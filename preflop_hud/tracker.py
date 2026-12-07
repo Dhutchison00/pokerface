@@ -137,8 +137,36 @@ class Hand:
         return sorted(seats, key=lambda s: rot.index(s) if s in rot else 99)
 
     def add(self, seat, action, to=None, inferred=False):
-        self.actions.append({"street": STREETS[self.street], "seat": seat, "pos": self.pos(seat),
-                             "action": action, "to": None if to is None else round(to, 2), "inferred": inferred})
+        st = STREETS[self.street]
+        rounded_to = None if to is None else round(to, 2)
+        if action in ("call", "bet", "raise", "allin"):
+            # Poker invariant: a seat cannot make two chip actions on the same street unless
+            # another seat made an aggressive action (bet/raise/allin) in between. Otherwise a
+            # rising bet for the same seat is a mid-animation/OCR update (or close_street settle)
+            # of its existing action, not a second action (prevents e.g. "SB call, SB call").
+            for idx in range(len(self.actions) - 1, -1, -1):
+                prev = self.actions[idx]
+                if prev["street"] != st:
+                    break
+                if prev["seat"] != seat:
+                    if prev["action"] in ("bet", "raise", "allin"):
+                        break
+                    continue
+                if prev["action"] in ("call", "bet", "raise", "allin"):
+                    if rounded_to is not None and (prev["to"] is None or rounded_to > prev["to"]):
+                        prev["to"] = rounded_to
+                    if action == "allin":
+                        prev["action"] = "allin"
+                    elif prev["action"] == "call" and action in ("bet", "raise"):
+                        prev["action"] = action
+                    prev["inferred"] = bool(prev["inferred"] and inferred)
+                    self.acted.add(seat)
+                    if idx == len(self.actions) - 1:
+                        self.last_actor = seat
+                    return
+                break
+        self.actions.append({"street": st, "seat": seat, "pos": self.pos(seat),
+                             "action": action, "to": rounded_to, "inferred": inferred})
         if action == "fold":
             self.folded.add(seat)
         if action not in ("fold",):

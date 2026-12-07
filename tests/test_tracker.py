@@ -391,4 +391,77 @@ tr.update(hu_obs(1.0, 1.0, t=0.3))
 tr.update(hu_obs(0.0, 0.0, board=("As", "8d", "3c"), t=0.6))
 assert line(tr, "preflop") == [("BTN", "call", 1.0, True), ("BB", "check", None, True)], line(tr, "preflop")
 print("heads-up blind handling OK")
+
+# ---------------------------------------------------------------- duplicate same-seat chip action coalescing
+# 1. HJ opens 2.5, SB calls (partial animation read 2.0, then settled 2.5): must NOT log "SB call, SB call"
+tb, tr = Table(), Tracker()
+tr.update(tb.obs())
+for i in (3, 4, 5):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(6, 2.5)                      # HJ opens 2.5
+tr.update(tb.obs())
+for i in (7, 0):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(1, 2.0)                      # SB call mid-animation read as 2.0
+tr.update(tb.obs())
+tb.bet(1, 2.5)                      # settles to 2.5 next frame
+tr.update(tb.obs())
+tb.fold(2)                          # BB folds
+tr.update(tb.obs())
+tb.deal("As", "7d", "2c")
+tr.update(tb.obs())
+pre_nonfold = [(p, a, to) for p, a, to, _ in line(tr, "preflop") if a != "fold"]
+assert pre_nonfold == [("HJ", "raise", 2.5), ("SB", "call", 2.5)], pre_nonfold
+
+# 2. Partial SB call 2.0 -> BB folds -> flop deals (close_street infers 2.5): still single SB call 2.5
+tb, tr = Table(), Tracker()
+tr.update(tb.obs())
+for i in (3, 4, 5):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(6, 2.5)
+tr.update(tb.obs())
+for i in (7, 0):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(1, 2.0)                      # partial read before flop sweeps
+tr.update(tb.obs())
+tb.fold(2)
+tr.update(tb.obs())
+tb.deal("As", "7d", "2c")
+tr.update(tb.obs())
+pre_nonfold2 = [(p, a, to) for p, a, to, _ in line(tr, "preflop") if a != "fold"]
+assert pre_nonfold2 == [("HJ", "raise", 2.5), ("SB", "call", 2.5)], pre_nonfold2
+
+# 3. Flop partial bet 1.5 -> settled bet 3.0 stays a single "bet 3.0" (never "bet 1.5, raise 3.0")
+tb.bet(1, 1.5)
+tr.update(tb.obs())
+tb.bet(1, 3.0)
+tr.update(tb.obs())
+assert [(p, a, to) for p, a, to, _ in line(tr, "flop")] == [("SB", "bet", 3.0)], line(tr, "flop")
+
+# 4. Partial call 2.0 -> settled 3-bet 8.0 upgrades cleanly to "raise 8.0", AND HJ calling 8.0 stays separate!
+tb, tr = Table(), Tracker()
+tr.update(tb.obs())
+for i in (3, 4, 5):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(6, 2.5)
+tr.update(tb.obs())
+for i in (7, 0):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(1, 2.0)                      # mid-animation before 3-bet settles
+tr.update(tb.obs())
+tb.bet(1, 8.0)                      # settles as 3-bet to 8.0
+tr.update(tb.obs())
+tb.fold(2)
+tr.update(tb.obs())
+tb.bet(6, 8.0)                      # HJ legitimately acts a second time after SB's 3-bet
+tr.update(tb.obs())
+pre_3b = [(p, a, to) for p, a, to, _ in line(tr, "preflop") if a != "fold"]
+assert pre_3b == [("HJ", "raise", 2.5), ("SB", "raise", 8.0), ("HJ", "call", 8.0)], pre_3b
+print("duplicate same-seat action coalescing OK")
 print("all tests passed")
