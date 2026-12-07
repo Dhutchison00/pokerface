@@ -27,3 +27,26 @@ data/validation/
 
 # Solved turns generated for the value-net pilot (python -m preflop_hud.pilot_data)
 data/pilot/
+
+# The data-generation kit built for other people to run (python -m preflop_hud.pilot_kit build)
+dist/
+
+# solver_v2 Rust build artifacts and large trained blueprints/checkpoints/datasets
+solver_v2/target/
+data/solver_v2/*.bp
+data/solver_v2/*.ckpt
+data/solver_v2/*.bkt
+data/solver_v2/*.tdt
+data/solver_v2/*.tmp.npz
+data/solver_v2/snaps_server_tmp/
+data/solver_v2/turn_pbs_server_shards/
+
+# Scratch study review artifacts (tracked data/review/lines.md remains tracked)
+data/review/
+
+# API keys / secrets, env files, and benchmark logs (keep frozen 150-spot benchmark suite)
+secrets/
+.env
+.env.*
+data/benchmarks/*
+!data/benchmarks/m1_frozen_150_spots.json

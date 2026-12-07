@@ -4,7 +4,10 @@ Each street is solved on its own, from that street's start, on a gto-server of t
 
   1. the flop: both players' ranges from the preflop line, each player's own reach at their last
      preflop decision times how often they took the action they took there, from the same preflop
-     charts the HUD shows (GTOpen exports first, else the HUD solver's cache).
+     charts the HUD shows (GTOpen exports first, else the HUD solver's cache). The common lines map
+     to the charts' heads-up nodes; any other line that ends heads-up (a squeeze, a cold call of a
+     3-bet, a limp-reraise, a caller who folds to a raise behind) is followed play by play through
+     a GTOpen export's lines (lines.py), when the export has it and it isn't too rare to be settled.
   2. the turn and river: each player's range is their reach at the end of the previous street's
      solved tree, combo by combo (so it holds the betting so far). A player who took a line the
      solver almost never takes keeps the range they had before it (noted).
@@ -22,14 +25,19 @@ from __future__ import annotations
 
 import atexit
 import collections
+import hashlib
+import json
 import os
 import threading
 import time
 
 import numpy as np
 
-from .cards import HAND_INDEX, HAND_NAMES, hole_cards_to_class
+from .cards import COMBO_WEIGHTS, HAND_INDEX, HAND_NAMES, hole_cards_to_class
+from .solved import LINE_MIN_PROB, LINE_MIN_STEP, LINE_SURE_PROB, LINE_SURE_STEP
 from .tracker import POSTFLOP_ORDER
+from . import lines as L
+from . import modes
 from . import multiway as mw
 from .multiway import players_at
 
@@ -38,8 +46,6 @@ PORT = 3741                     # the preflop batch uses 3739
 HERO_FLOOR = 0.02               # the hero's class is kept in the hero's range at least this much
 ROUGH_PCT, FINAL_PCT = 2.5, 0.3  # exploitability targets, % of the pot: a first answer, then refined
 MAX_ITERS = (600, 2000)
-MW_ITERS = (1000, 3000)          # the 3-way solver counts iterations per call, not in total
-MW_FINAL_PCT = 0.5
 PREFETCH_DEPTH = 4              # after a solve, read the street's nodes this many actions deep
 SIZE_NOTE = 0.15                # an observed bet this far (relative) from the menu's nearest is re-solved
 STREETS = ("flop", "turn", "river")
@@ -130,6 +136,104 @@ def _preflop_plan(hand):
     return None, f"preflop line {txt} isn't in the preflop charts yet (over-limps, limp-reraises, 4-bets, cold calls)"
 
 
+SIZE_OFF = 0.25                 # a preflop raise this far (relative) from the charts' size is noted
+MULTI_NOTE = ("{who} made with two or more other players still in: GTOpen prices flops with 3 or more players "
+              "at raw equity (no postflop play), so {those} less reliable (calling ranges come out too wide)")
+
+
+def line_plan(hand):
+    """Any preflop line, followed play by play: each flop player's range is made at their last
+    preflop decision, and that decision is one node of a GTOpen export's lines (lines.key).
+
+    Returns ({pos: {"key", "action", "faced", "others"}}, line text) or (None, reason). faced: the
+    bet that player faced there in bb (None when a raise's size wasn't read); others: how many
+    other players had chips in and hadn't folded when they made it."""
+    positions = hand.get("positions") or {}
+    if not positions:
+        return None, "positions unknown"
+    if any(note.startswith("joined") for note in hand.get("notes") or []):
+        return None, "the preflop action wasn't all seen (tracking started late): ranges unknown"
+    flop_pos = {positions.get(str(s)) for s in players_at(hand, "flop")}
+    line, folded, last, level, checked = [], [], {}, 1.0, []
+    for a in hand.get("actions") or []:
+        if a.get("street") != "preflop":
+            continue
+        pos, act, to = a.get("pos"), a.get("action"), a.get("to")
+        if act == "fold":
+            folded.append(pos)
+            continue
+        if act == "call":
+            kind = "c"
+        elif act == "raise":
+            kind = "r"
+        elif act == "allin":
+            kind = "j" if to is None or level is None or to > level + L.EPS else "c"
+        elif act != "check":
+            return None, f"preflop action {act!r} isn't one the charts have"
+        others = len({p for p, _ in line} - set(folded) - {pos})
+        if act == "check":                        # the big blind's option: it ends the action
+            last[pos] = {"key": L.key(line, pos), "action": "check", "faced": level, "others": others}
+            checked.append(pos)
+            continue
+        last[pos] = {"key": L.key(line, pos), "action": L.HUD_ACTION[kind], "faced": level, "others": others}
+        line.append((pos, kind))
+        if kind != "c":
+            level = None if to is None or level is None else max(level, to)
+    txt = ", ".join(filter(None, [L.describe(line)] + [f"{p} check" for p in checked])) or "no preflop action seen"
+    gone = list(dict.fromkeys(p for p, _ in line if p in folded))
+    if gone:
+        txt += f" ({', '.join(gone)} folded)"
+    if any(k == "j" for _, k in line):
+        return None, f"preflop line {txt}: an all-in before the flop isn't covered (the charts' all-ins are for equal stacks)"
+    if not flop_pos or any(p not in last for p in flop_pos):
+        return None, f"preflop line {txt}: not every flop player's last decision was seen"
+    return {p: last[p] for p in sorted(flop_pos, key=lambda p: last[p]["key"])}, txt
+
+
+def _line_weights(pos, step, d):
+    """A flop player's range from the line node d, judged like the line's chart is (solved.LINE_*).
+    Returns (weights, {"rare", "prob", "size": a note or None, "multi": text or None}) or (None, reason)."""
+    action = step["action"]
+    if action not in d["actions"]:
+        return None, f"the charts have no {action} for {pos} there"
+    reach = np.asarray(d["reach"], float)
+    strat = np.asarray(d["strategy"], float)[d["actions"].index(action)]
+    here = COMBO_WEIGHTS * reach
+    freq = float((here * strat).sum() / max(here.sum(), 1e-9))        # how often the solver makes this play
+    rare, prob = min(float(d.get("rare", 1.0)), freq), float(d.get("prob", 1.0)) * freq
+    if rare < LINE_MIN_STEP:
+        return None, (f"it includes a play the solver makes {rare * 100:.1f}% of the time, too rare for the "
+                      "ranges after it to be reliable")
+    if prob < LINE_MIN_PROB:
+        return None, "the solver reaches this line too rarely for its ranges to be reliable"
+    info = {"rare": rare, "prob": prob, "size": None, "multi": None}
+    faced, solved = step.get("faced"), float(d.get("facing") or 0.0)
+    if faced and solved > 1.0 and faced > 1.0 and abs(faced - solved) / solved > SIZE_OFF:
+        info["size"] = f"{pos}'s {action} is from charts solved for a {solved:g}bb bet; this one was {faced:g}bb"
+    max_pf = int(d.get("max_postflop") or 2) if d.get("engine") == "solver_v2" else 2
+    if step.get("others", 0) >= max_pf:
+        info["multi"] = f"{pos}'s {action}"
+    return np.clip(reach * strat, 0.0, 1.0), info
+
+
+def _line_notes(infos):
+    """The panel's notes for ranges read line by line: one for how rare the line is, one per raise
+    size the charts didn't have, one for decisions priced as multiway pots."""
+    notes = []
+    rare, prob = min(i["rare"] for i in infos), min(i["prob"] for i in infos)
+    if rare < LINE_SURE_STEP:
+        notes.append(f"Rare line: it includes a play the solver makes {rare * 100:.1f}% of the time, so the "
+                     "ranges are less settled than usual")
+    elif prob < LINE_SURE_PROB:
+        notes.append(f"Rare line (about 1 hand in {round(1 / prob, -3):,.0f}): the ranges are less settled than usual")
+    notes += [i["size"] for i in infos if i["size"]]
+    multi = [i["multi"] for i in infos if i["multi"]]
+    if multi:
+        notes.append(MULTI_NOTE.format(who=" and ".join(multi) + (" were" if len(multi) > 1 else " was"),
+                                       those="those ranges are" if len(multi) > 1 else "that range is"))
+    return notes
+
+
 def _start_stack(hand, seat):
     pre = (hand.get("start") or {}).get("preflop") or {}
     return (pre.get("stacks") or {}).get(seat, (pre.get("stacks") or {}).get(str(seat)))
@@ -140,16 +244,181 @@ def _flop_stack(hand, seat):
     return (fl.get("stacks") or {}).get(seat, (fl.get("stacks") or {}).get(str(seat)))
 
 
+def _try_v2_line_ranges(hand, lookup, game):
+    """Build exact 3-way preflop ranges line-by-line from our 5B `solver_v2` preflop blueprint
+    (covering both 3-way SRPs and 3-way 3-bet pots without the HU overcall proxy).
+    Returns the ranges dict on full match, or None to fall back to `mw.multiway_plan`."""
+    steps, lline = line_plan(hand)
+    if steps is None or len(steps) != 3:
+        return None
+    positions = hand.get("positions") or {}
+    n = len(positions)
+    seat_of = {v: int(k) for k, v in positions.items()}
+    stacks = []
+    for pos in steps:
+        s = _start_stack(hand, seat_of[pos])
+        if s is None:
+            to = max((a["to"] or 0.0 for a in hand["actions"] if a["street"] == "preflop" and a["pos"] == pos),
+                     default=0.0)
+            fs = _flop_stack(hand, seat_of[pos])
+            s = None if fs is None else fs + to
+        if s is not None:
+            stacks.append(s)
+    if len(stacks) < 2:
+        return None
+    eff = min(stacks)
+    dead = ((hand.get("start") or {}).get("preflop") or {}).get("dead") or 0.0
+    weights, sources, infos = {}, set(), []
+    v2_stack = None
+    for pos, step in steps.items():
+        v2_key = "V2L:" + step["key"][2:] if step["key"].startswith("L:") else step["key"]
+        node, src = lookup(n, eff, dead, game, v2_key)
+        if node is None or node.get("engine") != "solver_v2":
+            return None
+        w, more = _line_weights(pos, step, node)
+        if w is None:
+            return None
+        weights[pos] = w
+        infos.append(more)
+        sources.add(src)
+        if v2_stack is None and node.get("stack"):
+            v2_stack = float(node["stack"])
+    notes = _line_notes(infos)
+    if v2_stack and abs(eff - v2_stack) / v2_stack > 0.15:
+        notes.append(f"preflop ranges from solver_v2 {v2_stack:g}bb blueprint (this pot started at {eff:g}bb)")
+    return {"weights": weights, "line": lline, "source": " + ".join(sorted(sources)),
+            "eff_preflop": eff, "notes": notes}
+
+
+def _try_preflop_lib_ranges(hand, lookup, game):
+    """Build exact multi-sizing 2-player Flop starting ranges directly from `ExactPreflopLibrary`
+    (with Ganzfried-Sandholm pseudo-harmonic sizing interpolation + log-linear stack interpolation),
+    covering 2.0/2.25/2.75/3.0 opens, 3-bets, 4-bets, 5-bets, and limp-isos in <0.2 ms.
+    Returns ranges dict on hit, or None to fall back to standard chart lookup."""
+    solved_obj = getattr(lookup, "__self__", None)
+    lib = getattr(solved_obj, "preflop_lib", None)
+    eligible_fn = getattr(solved_obj, "_lib_eligible", None)
+    if lib is None or eligible_fn is None:
+        return None
+    if any(note.startswith("joined") for note in hand.get("notes") or []):
+        return None
+    positions = hand.get("positions") or {}
+    n = len(positions)
+    flop_seats = players_at(hand, "flop")
+    if len(flop_seats) != 2 or not n:
+        return None
+    flop_pos = [positions.get(str(s)) for s in flop_seats]
+    if any(not p for p in flop_pos):
+        return None
+
+    stacks = []
+    for s, pos in zip(flop_seats, flop_pos):
+        st = _start_stack(hand, s)
+        if st is None:
+            to = max((a["to"] or 0.0 for a in hand["actions"] if a["street"] == "preflop" and a["pos"] == pos),
+                     default=0.0)
+            fs = _flop_stack(hand, s)
+            st = None if fs is None else fs + to
+        if st is not None:
+            stacks.append(st)
+    if len(stacks) < 2:
+        return None
+    eff = min(stacks)
+    dead = ((hand.get("start") or {}).get("preflop") or {}).get("dead") or 0.0
+    g = modes.normalize(game)
+    ok, rp, rc = eligible_fn(n, eff, dead, g)
+    if not ok:
+        return None
+
+    pre_steps = []
+    level = 1.0
+    line_pairs = []
+    checked = []
+    for a in hand.get("actions") or []:
+        if a.get("street") != "preflop":
+            continue
+        pos, act, to = a.get("pos"), a.get("action"), a.get("to")
+        if act == "fold":
+            continue
+        if act == "check":
+            pre_steps.append((pos, "k", float(level)))
+            checked.append(pos)
+            continue
+        if act == "call":
+            amt = float(to) if to else level
+            pre_steps.append((pos, "c", amt))
+            line_pairs.append((pos, "c"))
+        elif act == "raise":
+            amt = float(to) if to else (2.5 if level <= 1.01 else round(level * 3.0, 2))
+            level = max(level, amt)
+            pre_steps.append((pos, "r", amt))
+            line_pairs.append((pos, "r"))
+        elif act == "allin":
+            amt = float(to) if to else eff
+            kind = "j" if amt > level + L.EPS else "c"
+            level = max(level, amt)
+            pre_steps.append((pos, kind, amt))
+            line_pairs.append((pos, kind))
+        else:
+            return None
+    if not pre_steps:
+        return None
+
+    res = lib.query(
+        num_players=n,
+        eff_stack_bb=eff,
+        pre_steps=pre_steps,
+        hero_pos=None,
+        rake_pct=rp,
+        rake_cap_bb=rc,
+    )
+    if res is None or not res.get("ranges"):
+        return None
+
+    weights = {}
+    for pos in flop_pos:
+        mpos = lib.map_pos(pos, n)
+        vec = res["ranges"].get(mpos)
+        if vec is None or float(np.sum(vec)) <= 1e-6:
+            return None
+        weights[pos] = np.clip(np.asarray(vec, dtype=float), 0.0, 1.0)
+
+    txt = ", ".join(filter(None, [L.describe(line_pairs)] + [f"{p} check" for p in checked])) or "preflop"
+    tbls = " + ".join(res.get("tables") or [])
+    return {
+        "weights": weights,
+        "line": txt,
+        "source": f"Exact Preflop Library ({tbls})",
+        "eff_preflop": eff,
+        "notes": [],
+    }
+
+
 def build_ranges(hand, lookup, game, multiway=False):
     """lookup(n, eff, dead, game, key) -> (node, source) | (None, reason), e.g. SolvedCharts.node.
-    multiway: the flop had three or more players (mw.multiway_plan's line mapping).
+    multiway: the flop had three or more players (tries `solver_v2` line-by-line ranges first
+    for 3-way pots, falling back to `mw.multiway_plan`).
     Returns {"weights": {pos: array(169)}, "line", "source", "notes"} or (None, reason)."""
     if multiway:
+        if len(players_at(hand, "flop")) == 3:
+            v2_rng = _try_v2_line_ranges(hand, lookup, game)
+            if v2_rng is not None:
+                return v2_rng, None
         plan, line = mw.multiway_plan(hand)
         plan_notes = [] if plan is None else list(dict.fromkeys(v[2] for v in plan.values() if len(v) > 2))
         plan = None if plan is None else {p: v[:2] for p, v in plan.items()}
     else:
+        lib_rng = _try_preflop_lib_ranges(hand, lookup, game)
+        if lib_rng is not None:
+            return lib_rng, None
         plan, line, plan_notes = preflop_plan(hand)
+    steps = None
+    if plan is None and not multiway:
+        # not one of the lines above: follow the hand's own line through a GTOpen export's lines
+        steps, lline = line_plan(hand)
+        if steps is None:
+            return None, lline
+        plan, line, plan_notes = {p: (v["key"], v["action"]) for p, v in steps.items()}, lline, []
     if plan is None:
         return None, line
     positions = hand["positions"]
@@ -169,9 +438,18 @@ def build_ranges(hand, lookup, game, multiway=False):
         return None, "stacks not read"
     eff = min(stacks)
     dead = ((hand.get("start") or {}).get("preflop") or {}).get("dead") or 0.0
-    weights, sources = {}, set()
+    weights, sources, infos = {}, set(), []
     for pos, (key, action) in plan.items():
         node, src = lookup(n, eff, dead, game, key)
+        if steps is not None:
+            if node is None:
+                return None, f"preflop line {line}: {src}"
+            weights[pos], more = _line_weights(pos, steps[pos], node)
+            if weights[pos] is None:
+                return None, f"preflop line {line}: {more}"
+            infos.append(more)
+            sources.add(src)
+            continue
         if node is None:
             return None, f"no preflop chart for {key}: {src}"
         if action not in node["actions"]:
@@ -179,6 +457,8 @@ def build_ranges(hand, lookup, game, multiway=False):
         strat = np.asarray(node["strategy"], float)[node["actions"].index(action)]
         weights[pos] = np.clip(np.asarray(node["reach"], float) * strat, 0.0, 1.0)
         sources.add(src)
+    if infos:
+        plan_notes = _line_notes(infos)
     return {"weights": weights, "line": line, "source": " + ".join(sorted(sources)), "eff_preflop": eff,
             "notes": plan_notes}, None
 
@@ -512,9 +792,22 @@ def hero_advice(view, hero_player, hero_cards):
 
 # ---------------------------------------------------------------- 3. the background solver
 class PostflopEngine:
-    """Owns a gto-server and one street's solve at a time; advise() never blocks."""
+    """Owns a persistent solver_v2 daemon (+ optional gto-server) and solves one street at a time;
+    advise() never blocks.
 
-    def __init__(self, lookup, gtopen_dir=None, port=PORT, api=None):
+    Hybrid routing when `solver_v2` is available (`use_v2=True` in live play):
+      - Heads-up pots (`hu_engine="auto"` / `"solver_v2"`): sub-3.2s pure-CPU `TurnValueNet`
+        1-street unabstracted DCFR+ on Flop + exact O(N) `exact_hu` CFR+ (with Reach-Safe
+        off-tree re-solving) on Turn & River with exact street-to-street combo range carry-over
+        (zero GPU VRAM overhead; set `hu_engine="gtopen"` to use GPU GTOpen instead).
+      - 3-8 way pots (flop, turn, river): solved live by `solver_v2` with exact street-to-street
+        combo range carry-over (M4 local_max / server_max blueprint continuations + exact_hu
+        fold-down takeover when a multiway pot folds down to 2 players).
+    """
+
+    def __init__(self, lookup, gtopen_dir=None, port=PORT, api=None,
+                 v2_server=None, use_v2=None, v2_blueprint=None, v2_buckets=None,
+                 v2_turn_net=None, hu_engine=None, v2_time_ms=5000):
         self.lookup = lookup
         self.gtopen_dir, self.port = gtopen_dir, port
         self._api = api                       # api(path, body) -> dict; tests pass a fake
@@ -535,20 +828,70 @@ class PostflopEngine:
         self._carry = {}                      # earlier street's solve key -> the ranges it ended with
         self._last_ok = {}                    # (hand id, street) -> (key, spot) of its last readable solve
         self._eq_cache = {}                   # (hand id, board, villains, ranges) -> equity
-        self._job_kind = "hu"                 # "hu": /api/*; "mw": the 3-way /api/mw/*
-        self._job_start_put = 0.0             # 3-way: each player's share of the starting pot (chips)
         self._warm = False
         self._thread = None
 
+        # solver_v2 hybrid backend (disabled by default when a test injects fake `api=...`)
+        self._v2_server = v2_server
+        self._v2_owns_server = v2_server is None
+        self._v2_blueprint = v2_blueprint
+        self._v2_buckets = v2_buckets
+        self._v2_turn_net = v2_turn_net
+        self._v2_has_blueprint = bool(v2_server.blueprint_path) if v2_server is not None else False
+        self._v2_has_turn_net = bool(v2_server.turn_net_path) if v2_server is not None else False
+        self._v2_time_ms = int(v2_time_ms)
+        if use_v2 is not None:
+            self._use_v2 = bool(use_v2)
+        elif v2_server is not None:
+            self._use_v2 = True
+        elif api is not None:
+            self._use_v2 = False
+        else:
+            from . import solver_v2 as v2
+            self._use_v2 = os.path.isfile(v2.exe_path())
+
+        he = str(hu_engine or "auto").strip().lower()
+        if he in ("valuenet", "v2", "solver_v2"):
+            self._hu_engine = "solver_v2"
+        elif he == "gtopen":
+            self._hu_engine = "gtopen"
+        else:
+            if api is not None:
+                self._hu_engine = "gtopen"
+            elif self._use_v2:
+                from . import solver_v2 as v2
+                has_tn = (
+                    bool(v2_server.turn_net_path)
+                    if v2_server is not None
+                    else bool(v2.find_best_turn_net(v2_turn_net))
+                )
+                self._hu_engine = "solver_v2" if has_tn else "gtopen"
+            else:
+                self._hu_engine = "gtopen"
+
+        self._v2_cv = threading.Condition()
+        self._v2_want = None                  # (v2_key, req_dict)
+        self._v2_running = None               # v2_key currently running
+        self._v2_results = {}                 # v2_key -> {"res": dict|None, "err": str|None, "secs": float}
+        self._v2_carry = {}                   # v2_key -> carry dict
+        self._v2_warm = False
+        self._v2_thread = None
+
     # ------------------------------------------------------------ HUD side
     def warm(self):
-        """Start the gto-server ahead of the first flop (it takes a second or two to come up)."""
-        with self._cv:
-            if self._warm:
-                return
-            self._warm = True
-            self._ensure_thread()
-            self._cv.notify_all()
+        """Start the active postflop backend(s) ahead of the first flop."""
+        if self._hu_engine == "gtopen":
+            with self._cv:
+                if not self._warm:
+                    self._warm = True
+                    self._ensure_thread()
+                    self._cv.notify_all()
+        if self._use_v2 and self._v2_server is None:
+            with self._v2_cv:
+                if not self._v2_warm:
+                    self._v2_warm = True
+                    self._ensure_v2_thread()
+                    self._v2_cv.notify_all()
 
     def advise(self, hand, game):
         """Chart dict for the current postflop spot (advice, or the reason there isn't any)."""
@@ -560,6 +903,8 @@ class PostflopEngine:
         ranges, why = build_ranges(hand, self.lookup, game)
         if ranges is None:
             return self._no_ranges(hand, why)
+        if self._use_v2 and self._hu_engine == "solver_v2":
+            return self._advise_v2(hand, ranges, game)
         street = hand["street"]
         carry = None
         for s in STREETS[:STREETS.index(street) + 1]:
@@ -572,8 +917,23 @@ class PostflopEngine:
             # an earlier street: the ranges its solve ended with go into the next street's solve
             carry, why = self._carry_of(hand, spot, key, carry)
             if carry is None:
+                if why and self._use_v2:
+                    with self._cv:
+                        gto_err = self._phase == "error" and self._job == key
+                    if gto_err:
+                        fb_notes = list(ranges.get("notes") or []) + [
+                            f"GTOpen unavailable ({why}): solved with solver_v2"
+                        ]
+                        return self._advise_v2(hand, ranges, game, notes=fb_notes)
                 return self._carry_wait(hand, s, why)
-        return self._advise_stage(hand, spot, key)
+        res = self._advise_stage(hand, spot, key)
+        if self._use_v2 and res["postflop"]["status"] == "error":
+            err_msg = res["postflop"].get("message") or "GTOpen error"
+            fb_notes = list(ranges.get("notes") or []) + [
+                f"GTOpen unavailable ({err_msg}): solved with solver_v2"
+            ]
+            return self._advise_v2(hand, ranges, game, notes=fb_notes)
+        return res
 
     def _no_ranges(self, hand, why):
         # the HUD solver computing a missing preflop grid point: retry until it lands
@@ -630,65 +990,21 @@ class PostflopEngine:
         return self._chart(hand, spot, status="ready", message=None, notes=notes, progress=prog, advice=adv,
                            refining=phase != "done", equity=equity)
 
-    # ------------------------------------------------------------ 3-way and bigger pots
+    # ------------------------------------------------------------ 3-8 way pots (solver_v2)
     def _advise_multiway(self, hand, game):
-        """3+ players saw the flop. A 3-way flop is too big to solve live: it shows your equity. After a
-        flop everyone checked, the turn is solved 3-way from the preflop ranges (a checked flop narrows
-        them little: heads-up, that beat every reduced flop tree tried), and the river from the ranges
-        the turn ended with (3-way, or heads-up if a player folded the turn). With mw.ESTIMATOR_LIVE the
-        flop's ranges come from a reduced 3-way flop solve instead, bet flops included. Your equity on
-        every street; equity alone where something can't be solved, with the reason."""
-        street = hand["street"]
+        """3-8 players saw the flop: solve live via `solver_v2` with exact street-to-street combo
+        range carry-over (showing showdown equity only if `solver_v2` is unavailable or >8 players)."""
         ranges, why = build_ranges(hand, self.lookup, game, multiway=True)
         if ranges is None:
             return self._no_ranges(hand, why)
         n_flop = len(players_at(hand, "flop"))
         notes = list(ranges.get("notes") or [])
-
-        def equity_only(reason):
-            return self._chart(hand, None, status="equity", equity=self._equity(hand, ranges, None),
-                               message=f"{reason}: your equity instead", notes=notes, ranges=ranges)
-        if n_flop > 3:
-            return equity_only(f"{n_flop}-way pots can't be solved")
-        est = mw.build_estimator_spot(hand, ranges, game)[0] if mw.ESTIMATOR_LIVE else None
-        if street == "flop":
-            if est is not None:
-                self._request(job_key(hand, est), est)     # its ranges are ready when the turn comes
-            return equity_only("3-way flops are too big to solve live")
-        if est is not None:
-            start, spot, first_note = "flop", est, mw.ESTIMATOR_NOTE
-        elif mw.checked_through(hand, "flop") and len(players_at(hand, "turn")) == 3:
-            spot, why = mw.build_mw_spot(hand, ranges, game, "turn")
-            if spot is None:
-                return equity_only(why)
-            start, first_note = "turn", mw.CHECKED_NOTE
-        else:
-            return equity_only("the 3-way flop was bet, and a 3-way flop can't be solved live, so the ranges "
-                               "for the turn are unknown")
-        key, carry = job_key(hand, spot), None
-        for s in STREETS[STREETS.index(start) + 1:STREETS.index(street) + 1]:
-            prev = STREETS[STREETS.index(s) - 1]
-            carry, why = self._carry_of(hand, spot, key, carry)
-            if carry is None:
-                if why is not None:
-                    return equity_only(why)
-                with self._cv:
-                    prog = dict(self._progress)
-                msg = ("Estimating the ranges the 3-way flop ended with (reduced flop solve)…" if prev == "flop"
-                       else f"Reading the ranges the {prev} ended with, for the {s}…")
-                return self._chart(hand, None, status="solving", message=msg, progress=prog,
-                                   equity=self._equity(hand, ranges, None), notes=notes, ranges=ranges)
-            if prev == start:
-                carry = dict(carry, notes=list(carry["notes"]) + [first_note])
-            n = len(players_at(hand, s))
-            spot, why = (mw.build_mw_spot(hand, ranges, game, s, carry) if n == 3
-                         else build_spot(hand, ranges, game, s, carry))
-            if spot is None:
-                return equity_only(why)
-            key = job_key(hand, spot)
-        if start == street:
-            spot["meta"]["notes"].append(first_note)
-        return self._advise_stage(hand, spot, key, equity=self._equity(hand, ranges, carry))
+        if self._use_v2 and 3 <= n_flop <= 8:
+            return self._advise_v2(hand, ranges, game, notes=notes, multiway_fallback=True)
+        reason = (f"{n_flop}-way pots exceed solver_v2's 8-player limit" if n_flop > 8
+                  else "solver_v2 is not available for multiway solving")
+        return self._chart(hand, None, status="equity", equity=self._equity(hand, ranges, None),
+                           message=f"{reason}: your equity instead", notes=notes, ranges=ranges)
 
     def _equity(self, hand, ranges, carry):
         """Your equity against everyone else still in (their carried ranges if known, else preflop),
@@ -757,8 +1073,6 @@ class PostflopEngine:
             return None, f"the {street}'s betting didn't end in its solved tree: no ranges for later streets"
         seat_of = {p: seat for seat, p in meta["players"].items()}
         notes = list((prev_carry or {}).get("notes") or [])
-        if meta.get("kind") == "mw":
-            return self._mw_carry(hand, key, meta, path, trail, notes, line)
         hands = {}
         for p in (0, 1):
             src = view
@@ -775,50 +1089,6 @@ class PostflopEngine:
                     break
             hands[seat_of[p]] = {x["combo"]: float(x["reach"]) for x in src["players"][p]["hands"]}
         carry = {"hands": hands, "notes": notes}
-        with self._cv:
-            self._carry = {k: v for k, v in self._carry.items() if k[0][0] == hand["id"]}
-            self._carry[(key, line)] = carry
-        return carry, None
-
-    def _mw_carry(self, hand, key, meta, path, trail, notes, line):
-        """A 3-way street's end ranges: the 3-way view holds only the actor's hands, so each player's
-        reach is read where they first act on the next street (its first node, then after one check,
-        then two: checking doesn't change the others' reach). A rare line (under LOW_LINE of a player's
-        weighted combos) keeps the range from before it, read at that player's own node."""
-        street = meta["street"]
-        nxt = STREETS[STREETS.index(street) + 1]
-        card = hand["board"][3 + STREETS.index(nxt) - 1] if len(hand["board"]) > 2 + STREETS.index(nxt) else None
-        if card is None:
-            return None, None
-        live = set(players_at(hand, nxt))
-        seat_of = {p: seat for seat, p in meta["players"].items()}
-        hands = {}
-        step = path + [{"type": "card", "card": card}]
-        try:
-            for _ in range(len(live)):
-                v = self._get_view(key, step)
-                if v["node_type"] != "action" or v["player"] is None:
-                    return None, "a player can't act on the next street (all-in): no ranges for it"
-                hands[seat_of[v["player"]]] = {x["combo"]: float(x["reach"]) for x in v["players"][v["player"]]["hands"]}
-                kinds = [a["kind"] for a in v["actions"]]
-                if "check" not in kinds:
-                    break
-                step = step + [_step(kinds.index("check"))]
-        except NeedView:
-            return None, None
-        if not live <= set(hands):
-            return None, "not every player's range could be read for the next street"
-        for a, b in zip(trail, trail[1:]):
-            p = a.get("player")
-            rc_a, rc_b = a.get("range_combos"), b.get("range_combos")
-            if a.get("node_type") != "action" or p is None or not rc_a or not rc_b or rc_a[p] <= 0:
-                continue
-            if rc_b[p] / rc_a[p] < LOW_LINE and seat_of[p] in live:
-                who = "you" if seat_of[p] == 0 else meta["pos"][seat_of[p]]
-                notes.append(f"on the {street} {who} took a line the solver almost never takes "
-                             f"({rc_b[p] / rc_a[p] * 100:.1f}% of the range): the range from before it is kept")
-                hands[seat_of[p]] = {x["combo"]: float(x["reach"]) for x in a["players"][p]["hands"]}
-        carry = {"hands": {s: h for s, h in hands.items() if s in live}, "notes": notes}
         with self._cv:
             self._carry = {k: v for k, v in self._carry.items() if k[0][0] == hand["id"]}
             self._carry[(key, line)] = carry
@@ -878,21 +1148,228 @@ class PostflopEngine:
               "advice": advice, "refining": refining, "equity": equity}
         if meta.get("street", "flop") != "flop":
             pf["ranges"] = f"{meta.get('source')}, narrowed by each street's solve"
-        if equity and (status == "equity" or meta.get("kind") == "mw"):
+        if equity and status == "equity":
             if not equity.get("narrowed"):
                 pf["notes"].append("equity is against their preflop ranges: the betting since isn't accounted "
                                    "for, so it's likely higher than your real equity")
             elif equity.get("stale"):
                 pf["notes"].append(f"equity is against their ranges at the start of the {street}: this street's "
                                    "bets aren't accounted for, so it's likely higher than your real equity")
-        if meta.get("kind") == "mw":
-            method = "GTOpen 3-way solver (beta) · one bet size and all-in raises per street"
+        if meta.get("kind") == "v2_flop_valuenet":
+            method = "solver_v2 TurnValueNet · heads-up flop · unabstracted 1-street DCFR+"
+        elif meta.get("kind") == "v2_exact_hu":
+            method = "solver_v2 exact CFR+ · heads-up · unabstracted turn/river"
+        elif meta.get("kind") == "v2":
+            n_p = meta.get("n_players")
+            way_txt = f"{n_p}-way" if n_p and n_p > 2 else "heads-up"
+            cont_txt = (
+                "exact river showdown" if meta.get("street") == "river"
+                else ("blueprint continuations" if meta.get("has_blueprint")
+                      else "depth-limited search")
+            )
+            method = f"solver_v2 · {way_txt} live search · {cont_txt}"
         elif meta:
             method = "GTOpen postflop solver · heads-up · each street solved from its start"
         else:
-            method = "Postflop advice: heads-up flop to river; 3-way turn and river; equity otherwise"
+            method = "Postflop advice: heads-up GTOpen/solver_v2; 3-8 way live solver_v2"
         return {"actions": [], "freqs": None, "approx": False, "title": title, "method": method,
                 "postflop": pf, "pending_solver": status == "solving"}
+
+    # ------------------------------------------------------------ solver_v2 hybrid backend
+    @staticmethod
+    def _v2_key(hand, street, req):
+        body = json.dumps(
+            {k: req.get(k) for k in ("board", "starting_pot_bb", "stacks_bb", "ranges",
+                                     "actions", "rake_pct", "rake_cap_bb", "menu",
+                                     "allow_oop_donk", "preflop_key", "hero_player", "hero_combo")},
+            sort_keys=True,
+        )
+        return (hand["id"], street, hashlib.sha1(body.encode()).hexdigest()[:16])
+
+    def _advise_v2(self, hand, ranges, game, notes=None, multiway_fallback=False):
+        """Solve any 2-8 way postflop spot (flop, turn, or river) via `solver_v2`, carrying exact
+        combo ranges street-to-street from earlier completed streets."""
+        from . import solver_v2 as v2
+
+        street = hand["street"]
+        base_notes = list(notes if notes is not None else (ranges.get("notes") or []))
+
+        def cant_solve(reason, carry_cur=None):
+            if multiway_fallback:
+                return self._chart(hand, None, status="equity",
+                                   equity=self._equity(hand, ranges, carry_cur),
+                                   message=f"{reason}: your equity instead",
+                                   notes=base_notes, ranges=ranges)
+            return self._chart(hand, None, status="unsupported", message=reason,
+                               notes=base_notes, ranges=ranges)
+
+        carry = None
+        for s in STREETS[:STREETS.index(street) + 1]:
+            seats = mw.action_order(hand, players_at(hand, s))
+            if len(seats) == 2:
+                street_ms = min(self._v2_time_ms, {"flop": 3000, "turn": 4000, "river": 2000}[s])
+            else:
+                street_ms = self._v2_time_ms
+            req, why = v2.build_search_request(
+                hand, ranges, game, carry=carry, time_budget_ms=street_ms, street=s
+            )
+            if req is None:
+                return cant_solve(why or f"cannot build {s} request", carry)
+            key = self._v2_key(hand, s, req)
+
+            if s != street:
+                with self._v2_cv:
+                    cached_carry = self._v2_carry.get(key)
+                if cached_carry is not None:
+                    carry = cached_carry
+                    continue
+                state, entry = self._request_v2(key, req)
+                if state == "pending":
+                    nxt = STREETS[STREETS.index(s) + 1]
+                    return self._chart(
+                        hand, None, status="solving",
+                        message=f"Solving the {s} ranges for the {nxt} (solver_v2)…",
+                        equity=self._equity(hand, ranges, carry),
+                        notes=base_notes, ranges=ranges,
+                    )
+                if entry.get("err"):
+                    return cant_solve(entry["err"], carry)
+                nxt_carry = v2.extract_carry(entry["res"], seats, notes=(carry or {}).get("notes"))
+                if nxt_carry is None:
+                    return cant_solve(f"could not extract {s} carry ranges", carry)
+                with self._v2_cv:
+                    self._v2_carry = {k: v for k, v in self._v2_carry.items() if k[0] == hand["id"]}
+                    self._v2_carry[key] = nxt_carry
+                carry = nxt_carry
+                continue
+
+            # Current street
+            eq = self._equity(hand, ranges, carry)
+            pos = {seat: hand["positions"][str(seat)] for seat in seats}
+            st = (hand.get("start") or {}).get(street) or {}
+            stk = st.get("stacks") or {}
+            vals = [stk.get(seat, stk.get(str(seat))) for seat in seats]
+            eff = min((x for x in vals if x is not None and x > 0.05), default=None)
+            all_notes = list(base_notes) + list((carry or {}).get("notes") or [])
+            base_meta = {
+                "kind": "v2",
+                "n_players": len(seats),
+                "pos": pos,
+                "street": street,
+                "pot": st.get("pot"),
+                "eff": eff,
+                "notes": all_notes,
+                "line": ranges.get("line"),
+                "source": ranges.get("source"),
+            }
+            state, entry = self._request_v2(key, req)
+            if state == "pending":
+                return self._chart(
+                    hand, {"meta": base_meta}, status="solving",
+                    message=f"Solving the {street} ({len(seats)}-way, solver_v2)…",
+                    equity=eq, ranges=ranges,
+                )
+            if entry.get("err"):
+                if multiway_fallback:
+                    return cant_solve(entry["err"], carry)
+                return self._chart(hand, {"meta": base_meta}, status="error",
+                                   message=entry["err"], equity=eq, ranges=ranges)
+            res = entry["res"]
+            is_exact = res.get("exploit_pct") is not None
+            is_turn_valuenet = (len(seats) == 2 and street == "flop" and is_exact and self._v2_has_turn_net)
+            base_meta["kind"] = (
+                "v2_flop_valuenet" if is_turn_valuenet
+                else ("v2_exact_hu" if is_exact else "v2")
+            )
+            base_meta["has_blueprint"] = self._v2_has_blueprint
+            prog = {
+                "engine": "solver_v2",
+                "exact_hu": is_exact and not is_turn_valuenet,
+                "turn_valuenet": is_turn_valuenet,
+                "n_players": len(seats),
+                "street": street,
+                "has_blueprint": self._v2_has_blueprint,
+                "iteration": res.get("iterations"),
+                "exploit_pct": res.get("exploit_pct"),
+                "gpu": False,
+                "secs": round(entry["secs"], 2),
+            }
+            spot_meta = {"meta": base_meta}
+            if res.get("street_ended") or res.get("player") is None:
+                return self._chart(hand, spot_meta, status="waiting",
+                                   message=f"{street.title()} betting is over",
+                                   progress=prog, equity=eq)
+            if res.get("player") != seats.index(0):
+                return self._chart(hand, spot_meta, status="waiting",
+                                   message="Waiting for another player to act",
+                                   progress=prog, equity=eq)
+            adv_eq = None if (eq is None or eq.get("stale")) else eq.get("equity")
+            adv = v2.format_hud_advice(res, hand, equity=adv_eq)
+            if adv is None:
+                return self._chart(hand, spot_meta, status="unsupported",
+                                   message="your hand isn't in the solved range",
+                                   progress=prog, equity=eq)
+            return self._chart(hand, spot_meta, status="ready", message=None,
+                               progress=prog, advice=adv, refining=False, equity=eq)
+
+    def _request_v2(self, key, req):
+        """Return ('done', entry) if already solved, else enqueue on `_v2_worker` and return ('pending', None)."""
+        with self._v2_cv:
+            hit = self._v2_results.get(key)
+            if hit is not None:
+                return "done", hit
+            if self._v2_want is None or self._v2_want[0] != key:
+                self._v2_want = (key, req)
+                self._ensure_v2_thread()
+                self._v2_cv.notify_all()
+        return "pending", None
+
+    def _ensure_v2_thread(self):
+        if self._v2_thread is None or not self._v2_thread.is_alive():
+            self._v2_thread = threading.Thread(target=self._v2_worker, daemon=True, name="postflop-solver-v2")
+            self._v2_thread.start()
+
+    def _get_v2_server(self):
+        if self._v2_server is None:
+            from . import solver_v2 as v2
+            bp, bkt = v2.find_best_blueprint(self._v2_blueprint, self._v2_buckets)
+            tn = v2.find_best_turn_net(self._v2_turn_net)
+            srv = v2.SolverV2Server(blueprint_path=bp, buckets_file=bkt, turn_net_path=tn)
+            info = srv.start()
+            self._v2_has_blueprint = bool(info.get("has_blueprint"))
+            self._v2_has_turn_net = bool(info.get("has_turn_net"))
+            self._v2_server = srv
+            self._v2_owns_server = True
+            atexit.register(self.close)
+        else:
+            self._v2_has_blueprint = bool(self._v2_server.blueprint_path)
+            self._v2_has_turn_net = bool(self._v2_server.turn_net_path)
+        return self._v2_server
+
+    def _v2_worker(self):
+        if self._v2_warm and self._v2_server is None:
+            try:
+                self._get_v2_server()
+            except Exception:
+                pass
+        while True:
+            with self._v2_cv:
+                while self._v2_want is None or self._v2_want[0] in self._v2_results:
+                    self._v2_cv.wait()
+                key, req = self._v2_want
+                self._v2_running = key
+            t0 = time.time()
+            try:
+                res = self._get_v2_server().search(req)
+                entry = {"res": res, "err": None, "secs": time.time() - t0}
+            except Exception as e:
+                entry = {"res": None, "err": f"solver_v2: {type(e).__name__}: {e}", "secs": time.time() - t0}
+            with self._v2_cv:
+                self._v2_results = {k: v for k, v in self._v2_results.items() if k[0] == key[0]}
+                self._v2_results[key] = entry
+                self._v2_running = None
+            with self._cv:
+                self.version += 1
 
     def _cached_view(self, key, path):
         """A view already read for this solve (any read-through), never asking for one."""
@@ -943,6 +1420,11 @@ class PostflopEngine:
                 self._server.__exit__(None, None, None)
             finally:
                 self._server = None
+        if self._v2_server is not None and self._v2_owns_server:
+            try:
+                self._v2_server.close()
+            finally:
+                self._v2_server = None
 
     def _set(self, **kw):
         with self._cv:
@@ -954,16 +1436,14 @@ class PostflopEngine:
         with self._cv:
             return self._want is None or self._want[0] != key
 
-    def _run_solve(self, key, target, max_iters, pausable=False, cap=None):
+    def _run_solve(self, key, target, max_iters, pausable=False):
         """One /api/solve to a target; False if a newer spot arrived meanwhile (solve stopped).
         pausable: the walk asking for a node pauses the solve to read it, then the solve continues
         (warm) -- the hero's advice never waits for the refinement."""
         body = {"max_iterations": max_iters, "target_exploit_pct": target, "check_every": 10}
-        api = "/api/mw" if self._job_kind == "mw" else "/api"
-        self.api(api + "/solve", body)
-        t_start = time.time()
+        self.api("/api/solve", body)
         while True:
-            st = self.api(api + "/status")
+            st = self.api("/api/status")
             with self._cv:
                 # GTOpen's status drops the GPU flag between runs: once seen this solve, keep it
                 gpu = bool(st.get("gpu")) or st.get("engine") == "gpu" or bool(self._progress.get("gpu"))
@@ -974,30 +1454,21 @@ class PostflopEngine:
                     raise RuntimeError(st["error"])
                 return True
             if self._superseded(key):
-                self.api(api + "/stop", {})
+                self.api("/api/stop", {})
                 return False
-            if cap is not None and time.time() - t_start > cap:
-                # out of time: take the strategy wherever it is (the estimator's ranges)
-                self.api(api + "/stop", {})
-                while self.api(api + "/status").get("state") == "running":
-                    time.sleep(0.05)
-                return True
             if pausable and self._missing_views(running=True):
-                self.api(api + "/stop", {})
-                while self.api(api + "/status").get("state") == "running":
+                self.api("/api/stop", {})
+                while self.api("/api/status").get("state") == "running":
                     time.sleep(0.05)
                 self._fetch_views(key)
-                self.api(api + "/solve", body)
+                self.api("/api/solve", body)
             time.sleep(0.15)
 
     def _fetch(self, key, tag, path):
         tkey = _tk(path)
         if (key, tag, tkey) in self._views:
             return False
-        if self._job_kind == "mw":
-            v = mw.mw_view(self.api("/api/mw/node", {"path": mw.mw_path(path), "ev": False}), self._job_start_put)
-        else:
-            v = self.api("/api/node", {"path": path})
+        v = self.api("/api/node", {"path": path})
         with self._cv:
             self._views[(key, tag, tkey)] = v
         return True
@@ -1066,8 +1537,6 @@ class PostflopEngine:
             old = self._job
             self._job, self._error, self._progress = key, None, {}
             self._job_si = STREETS.index(spot["meta"]["street"])
-            self._job_kind = spot["meta"].get("kind", "hu")
-            self._job_start_put = spot["meta"].get("start_put", 0.0)
             self._wanted_paths = [[]]           # the root: read as soon as the first solve lands
             # the previous solve's views stay: a re-solve with a new bet size shows its answer meanwhile
             self._views = {k: v for k, v in self._views.items() if k[0] in (key, old)}
@@ -1076,10 +1545,7 @@ class PostflopEngine:
         try:
             self._set(_phase="building", _tree_note=None)
             req, small = spot["request"], spot.get("request_small")
-            mwj = self._job_kind == "mw"
-            if mwj:
-                self.api("/api/mw/spot", req)
-            elif small and req["effective_stack"] >= DEEP_SPR * req["starting_pot"]:
+            if small and req["effective_stack"] >= DEEP_SPR * req["starting_pot"]:
                 self.api("/api/spot", small)        # deep: the full menu's tree would be too big anyway
                 self._set(_tree_note=SMALL_NOTE)
             else:
@@ -1088,14 +1554,7 @@ class PostflopEngine:
                     self.api("/api/spot", small)
                     self._set(_tree_note=SMALL_NOTE)
             self._set(_phase="solving")
-            if spot["meta"].get("estimator"):
-                # the 3-way flop range estimator: one run to ~1% of the pot, capped in time; no refining
-                if not self._run_solve(key, mw.ESTIMATOR_PCT, 400, cap=mw.ESTIMATOR_SECS):
-                    return
-                self._set(_phase="done", _view_tag=self._view_tag + 1)
-                self._fetch_views(key)
-                return
-            if not self._run_solve(key, ROUGH_PCT, MW_ITERS[0] if mwj else MAX_ITERS[0]):
+            if not self._run_solve(key, ROUGH_PCT, MAX_ITERS[0]):
                 return
             self._set(_phase="rough", _view_tag=self._view_tag + 1)
             self._fetch_views(key)
@@ -1104,8 +1563,7 @@ class PostflopEngine:
             if self._superseded(key):
                 return
             self._set(_phase="refining")
-            if not self._run_solve(key, MW_FINAL_PCT if mwj else FINAL_PCT, MW_ITERS[1] if mwj else MAX_ITERS[1],
-                                   pausable=True):
+            if not self._run_solve(key, FINAL_PCT, MAX_ITERS[1], pausable=True):
                 return
             # refined strategies: re-read the nodes, then switch over (the rough ones show meanwhile)
             with self._cv:

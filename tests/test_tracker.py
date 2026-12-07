@@ -349,4 +349,46 @@ h = play_on(tr, nxt)
 assert h["hero"] == "QsJs" and h["street"] == "flop" and h["board"] == ["9s", "5d", "3c"], h
 assert [a[:2] for a in line(tr, "preflop")][-3:] == [("BTN", "raise"), ("SB", "fold"), ("BB", "call")], h
 print("unread board OK")
+
+# ---------------------------------------------------------------- heads-up: BTN is the small blind (0.5bb post is NOT a limp)
+def hu_obs(btn_bet, bb_bet, board=(), hero="KhQc", t=0.3, btn_labels=(), bb_labels=()):
+    return {
+        "t": t, "ok": True, "hero": hero, "pot": 1.5, "board": list(board),
+        "positions": {"0": "BB", "1": "BTN"},
+        "seats": [
+            {"idx": 0, "present": True, "stack": round(10.0 - bb_bet, 2), "bet": bb_bet,
+             "labels": list(bb_labels), "has_cards": True, "all_in": False},
+            {"idx": 1, "present": True, "stack": round(10.0 - btn_bet, 2), "bet": btn_bet,
+             "labels": list(btn_labels), "has_cards": True, "all_in": False},
+        ],
+    }
+
+# normal HU deal: BTN posts 0.5bb, raises to 2.0bb, hero BB calls 2.0bb
+tr = Tracker()
+tr.update(hu_obs(0.5, 1.0, t=0.3))
+tr.update(hu_obs(2.0, 1.0, t=0.6))
+tr.update(hu_obs(2.0, 2.0, t=0.9))
+tr.update(hu_obs(0.0, 0.0, board=("As", "8d", "3c"), t=1.2))
+assert line(tr, "preflop") == [("BTN", "raise", 2.0, False), ("BB", "call", 2.0, False)], line(tr, "preflop")
+
+# normal HU deal: BTN limps to 1.0bb, flop comes (BB check inferred)
+tr = Tracker()
+tr.update(hu_obs(0.5, 1.0, t=0.3))
+tr.update(hu_obs(1.0, 1.0, t=0.6))
+tr.update(hu_obs(0.0, 0.0, board=("As", "8d", "3c"), t=0.9))
+assert line(tr, "preflop") == [("BTN", "call", 1.0, False), ("BB", "check", None, True)], line(tr, "preflop")
+
+# late-start HU deal: BTN already raised to 2.0bb on frame 1 -> inferred raise (not skipped, not limp)
+tr = Tracker()
+tr.update(hu_obs(2.0, 1.0, t=0.3))
+tr.update(hu_obs(2.0, 2.0, t=0.6))
+tr.update(hu_obs(0.0, 0.0, board=("As", "8d", "3c"), t=0.9))
+assert line(tr, "preflop") == [("BTN", "raise", 2.0, True), ("BB", "call", 2.0, False)], line(tr, "preflop")
+
+# late-start HU deal: BTN already limped to 1.0bb on frame 1 -> inferred limp
+tr = Tracker()
+tr.update(hu_obs(1.0, 1.0, t=0.3))
+tr.update(hu_obs(0.0, 0.0, board=("As", "8d", "3c"), t=0.6))
+assert line(tr, "preflop") == [("BTN", "call", 1.0, True), ("BB", "check", None, True)], line(tr, "preflop")
+print("heads-up blind handling OK")
 print("all tests passed")

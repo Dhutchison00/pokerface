@@ -1,0 +1,13 @@
+[package]
+name = "solver_v2"
+version = "0.1.0"
+edition = "2021"
+description = "Pluribus-style multi-way poker blueprint trainer (Linear MCCFR) and real-time depth-limited k-continuation search"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

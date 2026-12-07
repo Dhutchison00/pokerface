@@ -230,14 +230,25 @@ class Hand:
             early = [s["idx"] for s in obs["seats"]
                      if s["present"] and "fold" in s["labels"] and s["idx"] not in self.players and s["idx"] != 0]
             self.players_folded_before = True
-            # chips already in front of a seat other than the blinds: a limp or raise made before
+            # chips already in front of a seat beyond its posted blind: a limp or raise made before
             # we started (shown as a bet with a CALL/RAISE label). Logged with the folds, in order.
-            blinds = {k for k, v in self.positions.items() if v in ("SB", "BB")}
-            put = {s["idx"]: s["bet"] for s in obs["seats"]
-                   if s["idx"] in self.players and s["idx"] not in blinds and s["idx"] != 0 and s["bet"] > EPS}
+            # Heads-up: the small blind is named BTN, so include it in sb_seats (otherwise its 0.5bb
+            # blind post is misread as an inferred BTN limp before BTN's actual open-raise).
+            sb_pos = "BTN" if len(self.positions) == 2 else "SB"
+            sb_seats = {k for k, v in self.positions.items() if v == sb_pos}
+            bb_seats = {k for k, v in self.positions.items() if v == "BB"}
+            bb_val = max((self.contrib.get(k, 0.0) for k in bb_seats), default=0.0)
+            bb = bb_val if EPS < bb_val <= 1.0 + EPS else 1.0
+            put = {}
+            for s in obs["seats"]:
+                idx = s["idx"]
+                if idx not in self.players or idx == 0 or s["bet"] <= EPS or idx in bb_seats:
+                    continue
+                if idx in sb_seats and not (s["all_in"] or (s["bet"] >= bb - EPS and "sb" not in s["labels"])):
+                    continue
+                put[idx] = s["bet"]
             if (early or put) and self.positions:
                 self.players |= set(early)
-                bb = max((self.contrib.get(k, 0.0) for k in blinds), default=0.0)
                 level = bb
                 for i in self.after_last(early + list(put)):
                     if i not in put:

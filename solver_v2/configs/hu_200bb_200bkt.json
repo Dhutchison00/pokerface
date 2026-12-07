@@ -1,0 +1,105 @@
+{
+  "allow_cold_call_3bet": false,
+  "ante_bb": 0.0,
+  "bb_iso_size_bb": 3.5,
+  "flop_buckets": 200,
+  "fourbet_mult": 2.5,
+  "hu_postflop": [
+    {
+      "bet_allin": false,
+      "bet_pcts": [
+        33.0,
+        75.0,
+        125.0
+      ],
+      "max_raises": 3,
+      "raise_allin": true,
+      "raise_pcts": [
+        60.0
+      ]
+    },
+    {
+      "bet_allin": false,
+      "bet_pcts": [
+        33.0,
+        75.0,
+        125.0
+      ],
+      "max_raises": 3,
+      "raise_allin": true,
+      "raise_pcts": [
+        60.0
+      ]
+    },
+    {
+      "bet_allin": true,
+      "bet_pcts": [
+        33.0,
+        75.0,
+        125.0
+      ],
+      "max_raises": 3,
+      "raise_allin": true,
+      "raise_pcts": [
+        60.0
+      ]
+    }
+  ],
+  "limp_mode": "sb",
+  "max_postflop_3bet_players": 2,
+  "max_postflop_players": 2,
+  "max_preflop_raises": 5,
+  "mw_postflop": [
+    {
+      "bet_allin": false,
+      "bet_pcts": [
+        33.0,
+        75.0
+      ],
+      "max_raises": 2,
+      "raise_allin": true,
+      "raise_pcts": [
+        60.0
+      ]
+    },
+    {
+      "bet_allin": false,
+      "bet_pcts": [
+        33.0,
+        75.0
+      ],
+      "max_raises": 2,
+      "raise_allin": true,
+      "raise_pcts": [
+        60.0
+      ]
+    },
+    {
+      "bet_allin": true,
+      "bet_pcts": [
+        33.0,
+        75.0
+      ],
+      "max_raises": 2,
+      "raise_allin": true,
+      "raise_pcts": [
+        60.0
+      ]
+    }
+  ],
+  "num_players": 2,
+  "open_jam_max_bb": 20.0,
+  "open_size_bb": 2.5,
+  "overflow_mode": "showdown",
+  "postflop_allin_frac": 0.85,
+  "preflop_commit_frac": 0.4,
+  "preset": "rich",
+  "rake_cap_bb": 0.0,
+  "rake_pct": 0.0,
+  "river_buckets": 200,
+  "sb_open_size_bb": 2.5,
+  "stack_bb": 200.0,
+  "threebet_ip": 3.2,
+  "threebet_oop": 4.0,
+  "turn_buckets": 200
+}

@@ -144,6 +144,24 @@
   .pc small { font-size: 18px; height: 18px; }
   .pc.none { background: transparent; border: 1px dashed var(--line2); }
   .handtxt { min-width: 0; flex: 1 1 auto; }
+  /* how far to trust the suggestion (confidence.py): one large word in the level's colour, why
+     beside it, and the card's left edge in the same colour. It takes the place of the "Your hand"
+     label, so the card is the same size with or without it */
+  .conf { display: flex; align-items: center; gap: 10px; height: 28px; }
+  .conf .lv { flex: none; font-size: 16px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase;
+    line-height: 26px; padding: 0 13px; border-radius: 7px; border: 1px solid transparent; }
+  .conf .dt { min-width: 0; font-size: 12.5px; color: var(--muted); }
+  #heroCard { border-left: 8px solid var(--line2); transition: border-color .2s; }
+  #heroCard.lv-solved { border-left-color: #2f9e55; background-image: linear-gradient(90deg, rgba(47,158,85,.13), transparent 55%); }
+  #heroCard.lv-caution { border-left-color: var(--warn); background-image: linear-gradient(90deg, rgba(240,180,41,.13), transparent 55%); }
+  #heroCard.lv-estimate { border-left-color: #e8590c; background-image: linear-gradient(90deg, rgba(232,89,12,.16), transparent 55%); }
+  #heroCard.lv-yours { border-left-color: #2c6b8c; }
+  .lv-solved .lv { background: #2f9e55; color: #fff; }
+  .lv-caution .lv { background: var(--warn); color: #1d1500; }
+  .lv-estimate .lv { background: #e8590c; color: #fff; }
+  .lv-pending .lv { background: var(--panel2); color: var(--muted); border-color: var(--line2); }
+  .lv-yours .lv { background: #1c3b4d; color: var(--accent); border-color: #2c6b8c; }
+  .lv-caution .dt, .lv-estimate .dt { color: var(--text); }
   .advice { font-size: 22px; font-weight: 700; line-height: 30px; height: 30px; }
   .advice .sub { font-size: 13px; font-weight: 500; line-height: 1; }
   @container side (max-width: 440px) { .advice { font-size: 18px; } }
@@ -292,7 +310,7 @@
           <div class="hand">
             <div class="pcards" id="pcards"><div class="pc none"></div><div class="pc none"></div></div>
             <div class="handtxt">
-              <div class="lab">Your hand</div>
+              <div class="conf" id="conf"><span class="lab">Your hand</span></div>
               <div class="advice clip" id="advice">–</div>
             </div>
           </div>
@@ -427,8 +445,13 @@ function kindColor(row) { return /^all-in/i.test(row.label) ? "var(--allin)" : (
 
 function postflopHtml(pf) {
   const pr = pf.progress || {};
-  const solve = pr.iteration ? `solved ${pr.iteration} iterations · ${(+pr.exploit_pct).toFixed(2)}% of the pot from equilibrium` +
-    ` · ${pr.gpu ? "GPU" : "CPU"}${pr.secs != null ? ` · ${pr.secs}s` : ""}${pf.refining ? " · refining…" : ""}` : "";
+  const itTxt = pr.iteration ? (pr.engine === "solver_v2" ? Number(pr.iteration).toLocaleString() : pr.iteration) : "";
+  const eqTxt = pr.exploit_pct != null ? ` · ${(+pr.exploit_pct).toFixed(2)}% of the pot from equilibrium` : "";
+  const devTxt = pr.engine === "solver_v2"
+    ? (pr.turn_valuenet ? "solver_v2 TurnValueNet" : pr.exact_hu ? "solver_v2 exact CFR+" : (pr.has_blueprint ? "solver_v2 · blueprint" : "solver_v2"))
+    : (pr.gpu ? "GPU" : "CPU");
+  const solve = pr.iteration ? `solved ${itTxt} iterations${eqTxt} · ${devTxt}` +
+    `${pr.secs != null ? ` · ${pr.secs}s` : ""}${pf.refining ? " · refining…" : ""}` : "";
   const a = pf.advice;
   let msg = "", body = "";
   if (a) {
@@ -474,13 +497,40 @@ function renderChart(chart, hero) {
   lastChartKey = key;
   setClipped($("chartTitle"), chart ? chart.title : "No decision");
   setClipped($("method"), chart && chart.method !== "-" ? chart.method : "");
-  setHTML($("badge"), !chart || !chart.freqs ? "" : chart.override ? '<span class="badge override">your ranges</span>'
-    : chart.source === "gtopen" ? '<span class="badge exact">GTOpen · learned flop values</span>'
-    : chart.solver ? '<span class="badge exact">solver · postflop modelled</span>'
-    : chart.approx ? '<span class="badge approx">approximate</span>' : '<span class="badge exact">computed</span>');
+  const pf = chart && chart.postflop, pr = (pf && pf.progress) || {};
+  let badgeHtml = "";
+  if (chart && chart.freqs) {
+    badgeHtml = chart.override ? '<span class="badge override">your ranges</span>'
+      : chart.source === "preflop_lib" ? '<span class="badge exact">Exact Preflop Library</span>'
+      : chart.source === "solver_v2" ? '<span class="badge exact">solver_v2 · multiway</span>'
+      : chart.source === "gtopen" && chart.multiway ? '<span class="badge approx">GTOpen · multiway, rough</span>'
+      : chart.source === "gtopen" ? '<span class="badge exact">GTOpen · learned flop values</span>'
+      : chart.solver ? '<span class="badge exact">solver · postflop modelled</span>'
+      : chart.approx ? '<span class="badge approx">approximate</span>' : '<span class="badge exact">computed</span>';
+  } else if (pf && pf.advice) {
+    if (pr.engine === "solver_v2") {
+      const w = (pr.n_players || 2) > 2 ? `${pr.n_players}-way` : "HU";
+      if (pr.turn_valuenet) {
+        badgeHtml = '<span class="badge exact">solver_v2 · TurnValueNet</span>';
+      } else if (pr.exact_hu) {
+        badgeHtml = '<span class="badge exact">solver_v2 · exact CFR+</span>';
+      } else if ((pr.n_players || 2) <= 3 && (pr.has_blueprint || pr.street === "river")) {
+        badgeHtml = `<span class="badge exact">solver_v2 · ${w} live</span>`;
+      } else {
+        badgeHtml = `<span class="badge approx">solver_v2 · ${w} live</span>`;
+      }
+    } else {
+      const dev = pr.gpu ? "GPU" : "CPU";
+      badgeHtml = pf.refining ? `<span class="badge approx">GTOpen · ${dev} refining</span>`
+        : `<span class="badge exact">GTOpen · ${dev}</span>`;
+    }
+  } else if (pf && pf.status === "equity") {
+    badgeHtml = '<span class="badge approx">equity only</span>';
+  }
+  setHTML($("badge"), badgeHtml);
 
   // the stage holds either the grid or the postflop panel; its size is the same for both
-  const pf = chart && chart.postflop, pfEl = $("postflop");
+  const pfEl = $("postflop");
   const swapped = pfEl.hidden === !!pf;
   grid.hidden = !!pf;
   pfEl.hidden = !pf;
@@ -518,6 +568,13 @@ function renderHero(st) {
   setHTML($("pcards"), [0, 1].map(i => ranks[i]
     ? cardHtml(ranks[i], (hc.colors || [])[i] || "black", (hc.suits || [])[i]) : '<div class="pc none"></div>').join(""));
   const adv = $("advice"), bar = $("heroBar"), txt = $("heroTxt"), ev = $("heroEv");
+  // how far to trust the suggestion (confidence.py): the level as a large word, the first reason
+  // beside it, every reason on hover (and in Notes for preflop charts)
+  const c = st.confidence, why = c && c.reasons ? c.reasons : [];
+  setClass($("heroCard"), "card" + (c ? " lv-" + c.level : ""));
+  setHTML($("conf"), !c ? '<span class="lab">Your hand</span>' : `<span class="lv">${esc(c.label)}</span>` +
+    `<span class="dt clip">${esc(c.detail)}${why.length > 1 ? ` · +${why.length - 1} more` : ""}</span>`);
+  setTitle($("conf"), !c ? "" : why.length ? why.join("\n") : c.detail);
   // caveats that change how to read the advice: on their own line, next to it
   const shown = hero && chart && chart.freqs && !(chart.postflop && chart.postflop.advice);
   setClipped($("heroFlag"), !shown ? "" : [hero.unreached ? "This hand rarely gets here: frequencies are unreliable, go by EV" : "",
@@ -620,7 +677,7 @@ function renderSpot(st) {
   const notes =
     (err ? li("err", err) : "") + (flash ? li(flash.cls, flash.text) : "") +
     (sp.warnings || []).map(w => li("warn", w)).join("") +
-    (st.chart && st.chart.note ? li("warn", st.chart.note) : "") +
+    reasons(st).map(r => li("warn", r)).join("") +
     (st.override_errors || []).map(e => li("warn", "Range file: " + e)).join("") +
     (hand && hand.finished ? li("", "Hand finished · next hand starts when new cards are dealt") : "") +
     (hand && hand.notes || []).map(n => li("", "Tracker: " + n)).join("") +
@@ -633,6 +690,14 @@ function renderSpot(st) {
   if (seats) seatCount = seats.length;
   setHTML(document.querySelector("#seats tbody"),
     seats ? seats.map(seatRow).join("") : Array.from({ length: seatCount }, () => seatRow(null)).join(""));
+}
+
+// Why a preflop chart isn't rated "solved": each of the confidence's reasons (the chart's own notes
+// are among them). Postflop reasons are in the advice panel already.
+function reasons(st) {
+  const c = st.confidence, ch = st.chart;
+  if (c && ch && ch.freqs && (c.level === "caution" || c.level === "estimate") && c.reasons && c.reasons.length) return c.reasons;
+  return ch && ch.note ? [ch.note] : [];
 }
 
 // a message from a button (not from the server): stays in Notes for a few seconds

@@ -93,6 +93,27 @@ Charts come from three sources, in this order of priority. The page badges each 
    (multiway pots, squeezes, limps other than the SB's) and fills in while a missing solution is
    being computed.
 
+Multiway pots, squeezes and other seats' limps come from GTOpen's charts instead when an export
+has that line (see [Multiway lines](#multiway-lines)). The approximate model then says in Notes why
+a spot fell to it.
+
+### How far to trust a suggestion
+
+Next to your hand's advice the page shows one large word, in a colour the card's left edge shares,
+with the first reason beside it (hover for all of them; for preflop charts they are also in Notes):
+
+| Level | Means | Examples |
+|---|---|---|
+| **Solved** (green) | A converged solve of this spot, nothing assumed | A postflop solve within 0.5% of the pot of equilibrium; a GTOpen heads-up preflop chart; a live jam/fold equilibrium with the real stacks |
+| **Caution** (amber) | A solve with a known gap; every gap is listed | Postflop: the first answer while the solve still refines, a solve that stopped above 0.5%, a bet mapped to another size, assumed ranges, ranges from the HUD's own preflop solver, the 3-way solver. Preflop: the HUD's own solver (its flops are a model), a multiway or rare line, a bet or stack depth far from the solved one, a hand that rarely reaches the spot |
+| **Estimate** (orange) | No usable solve of this spot | The approximate preflop model; equity only after the flop; a multiway chart for the big blind (it folds 0–1% of hands) |
+| **Solving** (grey) | A solve is running, nothing to show yet | |
+
+The rules are in `preflop_hud/confidence.py` (`SOLVED_PCT` is the 0.5%). It reads what each chart
+already says about itself: a note on a chart always counts as a gap. It can't see what no chart
+reports, such as unequal stacks behind the effective one, or how good GTOpen's learned flop values
+are: "Solved" means solved within the model, as everywhere on this page.
+
 ### How the solver works (`preflop_hud/solver.py`)
 
 It solves a full preflop game tree with **Discounted CFR**, the regret-minimisation algorithm
@@ -160,8 +181,9 @@ big-blind antes both work. A dead-money amount that isn't cached is solved on fi
 **Known limits, all simplifications common to preflop-only solvers:**
 - **Not GTO Wizard:** it doesn't solve postflop, so pots that see a flop depend on the
   realisation model.
-- **No squeezes or multiway pots:** once someone calls or 3-bets, everyone behind folds. A cold
-  call pays a small pot tax for the players still to act, to stand in for squeeze risk.
+- **No squeezes or multiway pots** in the HUD's own tree: once someone calls or 3-bets, everyone
+  behind folds. A cold call pays a small pot tax for the players still to act, to stand in for
+  squeeze risk. GTOpen's tree has them: see [Multiway lines](#multiway-lines).
 - **Equal stacks** in the grid; real stacks are used only in the live jam/fold spots.
 - **Other simplifications:** card removal against third players is ignored, results are chip EV
   (no ICM), and bet sizes are fixed.
@@ -199,6 +221,7 @@ preflop_hud/
   spot.py          positions, action so far, effective stack -> decision point
   solver.py        preflop CFR solver, game tree, postflop realisation model, solution cache
   solved.py        maps a detected spot to a solver node (or a live jam/fold solve)
+  lines.py         the action so far as a chart key (multiway spots, postflop ranges), off a frame or the tracker
   tracker.py       rebuilds the hand's action from successive reads
   postflop.py      live heads-up advice, flop to river: each street solved by GTOpen from its start
   multiway.py      3-way pots: multiway preflop ranges, equity, the lean 3-way turn/river spots
@@ -207,6 +230,7 @@ preflop_hud/
                    offline checks of the 3-way shortcuts against full solves (need GTOpen)
   rank_templates.py  card ranks by template matching: an alternative reader, not wired in
   strategy.py      chart dispatch + the approximate fallback model
+  confidence.py    how far to trust the suggestion on screen: solved, caution or estimate
   overrides.py     your range files
   equity.py        169x169 preflop equity table (Monte Carlo, cached in data/)
   evaluator.py     vectorised 7-card hand evaluator
@@ -311,6 +335,53 @@ cargo build --release -p server --features gpu
   60 bb: 1.65M nodes, about 6 s per iteration on an RTX 5070 Ti).
 - The checkpoints and logs live in GTOpen's `saves/preflop/` folder.
 
+### Multiway lines
+
+GTOpen solves the whole preflop tree, so an export also holds every decision that follows a line of
+play the solver takes at least once in 100,000 hands: an open and a cold caller, a squeeze, a cold
+4-bet, limps from other seats (`--min-line-prob` moves that bar; `0` exports the heads-up nodes only).
+The 8-handed 60bb export has 2,177 such decisions on top of its 151 heads-up ones, in 745 KB.
+
+The HUD looks a chart up by the action so far: `UTG raise, HJ call` and you on the button is one
+decision of the tree. While you haven't put chips in, that is read off the frame (everyone in front
+has acted once, in seat order). Once the action comes back to you it comes from the hand tracker,
+and only if the tracker's players and bets match the screen. The spots the HUD's own solver has
+(heads-up ones) are unchanged and looked up first.
+
+What a multiway chart is worth:
+
+- **Calls are too wide, most of all in the blinds.** GTOpen prices a flop with three or more
+  players at raw showdown equity, with no postflop play ("multiway ranges are the least reliable",
+  its README says). On the 60bb export the big blind folds 50% to a UTG open heads-up and 1.4% once
+  the HJ has called. Such a chart has an amber **GTOpen · multiway, rough** badge and says so in
+  Notes. Raises and the folds of trash are the more believable part.
+- **Rare lines aren't settled.** A line is only shown when the solver reaches it at least once in
+  100,000 hands and none of its plays is one the solver makes under 1% of the time; below 1 in
+  10,000 hands, or with a play under 2%, the chart carries a "rare line" caution
+  (`LINE_MIN_*` and `LINE_SURE_*` in `solved.py`: the bar is applied when a chart is looked up, so
+  changing it needs no new solve). Anything rarer goes to the approximate model, with the reason.
+- **Limped pots are mostly not covered.** The solver open-limps from seats other than the small
+  blind under 0.1% of the time at 25bb and less, and 0.3–2.8% at 60bb and deeper, so the line after
+  such a limp is missing or too rare. A table that limps a lot gets the approximate model there.
+- **Short all-ins aren't covered.** The charts have equal stacks, so an all-in in them is for the
+  whole stack. A short stack's shove among bigger stacks is a different spot and gets no chart
+  (an all-in more than 25% off the stack the chart was solved for).
+- Equal stacks and fixed bet sizes, as everywhere in the grid. A bet more than 25% off the solved
+  size is noted.
+
+The 10 to 60bb exports have lines. The 80 and 100bb ones don't yet: they were exported before lines
+existed and their GTOpen saves were deleted. To add them, solve those two depths again (several
+hours on an RTX 5070 Ti):
+
+```powershell
+.\.venv\Scripts\python -m preflop_hud.gtopen batch --players 8 --stack 80 100 --limp --add-lines --keep-saves
+```
+
+`--add-lines` redoes only the stacks whose export has no lines (exported again from a kept save,
+solved again otherwise); without it, `batch` skips every stack already exported. `--keep-saves`
+keeps the 2–4 GB checkpoints, so a later change to the export needs no solve. Other table sizes have
+no GTOpen export at all: `--players 7` and so on are separate batches.
+
 ## Live postflop advice
 
 From the flop to the river, while you're heads-up (neither player all-in), the left panel switches
@@ -326,6 +397,24 @@ spot. It needs GTOpen built (see the section below), with `"gtopen_dir"` in `con
    limp outside the SB (0.2% of hands or less at 10–35bb, up to ~3% at 100bb), so the solver's nodes
    after such a limp aren't converged: the limper's range is assumed to be its open-raise range, an
    iso-raise the raiser's open range (the BB's: its range against an SB limp), noted on the panel.
+
+   Any other line that ends heads-up is followed play by play through the GTOpen export's
+   [lines](#multiway-lines): a squeeze that the opener or the caller calls, a cold call of a 3-bet
+   after the opener folds, a limp-reraise that's called, an over-limped pot that's raised down to two
+   players. Each player's range is made at their last decision in the real line, folds by the others
+   included. It needs an export with lines for the table size and stack depth (8-handed, 10 to 60bb
+   so far), and the line has to be one the solver plays often enough to be settled: the same bar as
+   the preflop charts (`LINE_MIN_*` in `solved.py`), counting the last play itself. The panel notes a
+   rare line, a raise more than 25% off the size the charts solved, and a decision made with two or
+   more other players still in (GTOpen prices those flops at raw equity, so that range is less
+   reliable). Not covered this way: an all-in before the flop, and lines the export doesn't have.
+   In the 60bb export the opener's own 4-bet is always a jam, so open, 3-bet, 4-bet, call between
+   the same two players isn't there (a called cold 4-bet is). These lines mostly pass the bar from
+   30bb up: counted on the exports, a handful of squeeze and cold-call lines at 25 to 35bb, dozens
+   at 50 and 60bb, next to none at 21bb and less, where the raises are jams. A limp from a seat
+   other than the SB passes only at the deepest stacks, where the solver limps often enough (the HJ
+   2.8% at 60bb). There the limp nodes are used as they are, with the rare-line note, unlike the
+   single-limp lines above, which swap in assumed ranges.
 2. **Turn and river ranges** carry the betting so far: each street is solved on its own, from its
    start, and each player's range for the next street is their reach at the end of the previous
    street's solved tree, combo by combo. Re-solving from each street's start gives the same answers
@@ -389,8 +478,9 @@ GTOpen's three-player solver (beta) is used where it answers live, and your equi
   3-way advice gives each action's frequency but no EV loss (the 3-way solver doesn't report per-action
   EVs).
 
-Shown instead of advice, with the reason: preflop lines not covered above (over-limps, limp-reraises,
-4-bets, cold calls), hands where tracking started after the preflop action, pots where you're all-in
+Shown instead of advice, with the reason: preflop lines the charts don't have or the solver takes too
+rarely (an opener's 4-bet that's called, most lines at 21bb and less, anything at a table size or depth
+without a lines export), hands where tracking started after the preflop action, pots where you're all-in
 or nobody with chips is left to bet against you, and an unread hole-card suit. Advice is off while
 recording, as everywhere.
 

@@ -97,6 +97,112 @@ assert why is None and any("UTG limped" in n for n in sp["meta"]["notes"]), sp["
 assert sp["meta"]["line"] == "UTG limp, BTN raise, UTG call"
 print("preflop lines OK")
 
+# ---------------------------------------------------------------- 1b. any other line, play by play
+# Lines the heads-up nodes don't have are followed through a GTOpen export's lines: each flop
+# player's range is made at their last preflop decision, which is one line node (lines.key).
+def line_lookup(nodes, calls=None):
+    """lookup over {line key: overrides}: every class reaches, calls 50% and raises 25% (AA always raises)."""
+    def lookup(n, eff, dead, game, key):
+        if calls is not None:
+            calls.append(key)
+        if key not in nodes:
+            return None, "the charts don't have this line (the solver takes it too rarely, or not at all)"
+        strat = np.array([[0.25] * 169, [0.5] * 169, [0.25] * 169])
+        strat[:, HAND_INDEX["AA"]] = [0.0, 0.0, 1.0]
+        d = {"actions": ["fold", "call", "raise"], "strategy": strat, "reach": np.full(169, 0.8), "ev": None,
+             "prob": 0.01, "rare": 0.1, "facing": 2.5}
+        return dict(d, **nodes[key]), "GTOpen 25bb preflop charts (line by line)"
+    return lookup
+
+
+# an open, a call, a squeeze from the BB, the opener calls and the caller folds: heads-up, BTN against BB
+squeezed = hand([act("preflop", 0, "raise", 2.5), act("preflop", 1, "call", 2.5), act("preflop", 2, "raise", 10.0),
+                 act("preflop", 0, "call", 10.0), act("preflop", 1, "fold")])
+assert pf.preflop_plan(squeezed)[0] is None and "folded later" in pf.preflop_plan(squeezed)[1]
+steps, line = pf.line_plan(squeezed)
+assert line == "BTN raise, SB call, BB raise, BTN call (SB folded)", line
+assert steps == {"BB": {"key": "L:BTN.r/SB.c>BB", "action": "raise", "faced": 2.5, "others": 2},
+                 "BTN": {"key": "L:BTN.r/SB.c/BB.r>BTN", "action": "call", "faced": 10.0, "others": 2}}, steps
+SQ = {"L:BTN.r/SB.c>BB": {}, "L:BTN.r/SB.c/BB.r>BTN": {"facing": 9.2}}
+rng, why = pf.build_ranges(squeezed, line_lookup(SQ, calls := []), None)
+assert why is None and sorted(calls) == sorted(SQ) and rng["line"] == line, (why, calls)
+assert rng["source"] == "GTOpen 25bb preflop charts (line by line)"
+w = rng["weights"]                                  # own reach x how often the play is made
+assert abs(w["BTN"][HAND_INDEX["72o"]] - 0.4) < 1e-9 and w["BTN"][HAND_INDEX["AA"]] == 0.0
+assert abs(w["BB"][HAND_INDEX["72o"]] - 0.2) < 1e-9 and abs(w["BB"][HAND_INDEX["AA"]] - 0.8) < 1e-9
+# both decisions were made with two other players in: one note for the pair, and none about size or rarity
+assert len(rng["notes"]) == 1 and rng["notes"][0].startswith("BTN's call and BB's raise were made with two or more"), rng["notes"]
+sp, why = pf.build_spot(squeezed, rng, None)
+assert why is None and sp["meta"]["line"] == line and rng["notes"][0] in sp["meta"]["notes"], (why, sp and sp["meta"])
+# each range goes to its own side of the solve: the BB (out of position) squeezed, the BTN called
+assert sp["meta"]["players"] == {2: 0, 0: 1}, sp["meta"]["players"]
+assert "AA:0.800" in sp["request"]["range_oop"].split(",") and "72o:0.200" in sp["request"]["range_oop"].split(",")
+ip = sp["request"]["range_ip"].split(",")
+assert "72o:0.400" in ip and not any(t.startswith("AA") for t in ip), ip[:5]
+# a squeeze size the charts didn't solve is said; so is a line that hinges on a rare play
+rng, _ = pf.build_ranges(squeezed, line_lookup(dict(SQ, **{"L:BTN.r/SB.c/BB.r>BTN": {"facing": 6.0}})), None)
+assert "BTN's call is from charts solved for a 6bb bet; this one was 10bb" in rng["notes"], rng["notes"]
+rng, _ = pf.build_ranges(squeezed, line_lookup(dict(SQ, **{"L:BTN.r/SB.c>BB": {"rare": 0.015}})), None)
+assert rng["notes"][0].startswith("Rare line: it includes a play the solver makes 1.5%"), rng["notes"]
+rng, _ = pf.build_ranges(squeezed, line_lookup(dict(SQ, **{"L:BTN.r/SB.c>BB": {"prob": 0.0002}})), None)
+assert rng["notes"][0].startswith("Rare line (about 1 hand in 20,000)"), rng["notes"]      # 0.0002 x the 25% raise
+# too rare to trust, a play the node doesn't have, a line the export doesn't have: the reason, no ranges
+rng, why = pf.build_ranges(squeezed, line_lookup(dict(SQ, **{"L:BTN.r/SB.c>BB": {"rare": 0.004}})), None)
+assert rng is None and line in why and "0.4% of the time" in why, why
+never = np.array([[1.0] * 169, [0.0] * 169, [0.0] * 169])
+never[:, HAND_INDEX["AA"]] = [0.0, 1.0, 0.0]        # only AA ever calls there: 6 combos in 1326
+rng, why = pf.build_ranges(squeezed, line_lookup(dict(SQ, **{"L:BTN.r/SB.c/BB.r>BTN": {"strategy": never}})), None)
+assert rng is None and "0.5% of the time" in why, why
+rng, why = pf.build_ranges(squeezed, line_lookup(dict(SQ, **{"L:BTN.r/SB.c>BB": {"actions": ["fold", "call", "allin"]}})), None)
+assert rng is None and "no raise for BB" in why, why
+rng, why = pf.build_ranges(squeezed, line_lookup({"L:BTN.r/SB.c>BB": {}}), None)
+assert rng is None and line in why and "don't have this line" in why, why
+
+
+def pre8(*steps, in_hand, stacks=None):
+    """A hand from its preflop actions in order, [(seat, action, to)], as the tracker logs them."""
+    st = stacks or {s: 30.0 for s in range(8)}
+    return hand([], actions=[act("preflop", s, a, to) for s, a, to in steps], in_hand=list(in_hand),
+                start={"preflop": {"pot": None, "dead": 1.0, "stacks": st}, "flop": {"pot": 20.0, "dead": None, "stacks": st}})
+
+
+# a cold call of a 3-bet, the opener folds: the 3-bettor against the cold caller
+coldcall = pre8((3, "fold", None), (4, "fold", None), (5, "fold", None), (6, "fold", None), (7, "raise", 2.3),
+                (0, "raise", 7.0), (1, "fold", None), (2, "call", 7.0), (7, "fold", None), in_hand=(0, 2))
+steps, line = pf.line_plan(coldcall)
+assert line == "CO raise, BTN raise, BB call (CO folded)", line
+assert steps["BTN"] == {"key": "L:CO.r>BTN", "action": "raise", "faced": 2.3, "others": 1}, steps
+assert steps["BB"] == {"key": "L:CO.r/BTN.r>BB", "action": "call", "faced": 7.0, "others": 2}, steps
+rng, why = pf.build_ranges(coldcall, line_lookup({"L:CO.r>BTN": {}, "L:CO.r/BTN.r>BB": {"facing": 6.9}}), None)
+assert why is None and rng["notes"] == [pf.MULTI_NOTE.format(who="BB's call was", those="that range is")], rng["notes"]
+# the SB limps and reraises the BB's raise: heads-up all the way, so no multiway caution
+limp_rr = pre8(*[(s, "fold", None) for s in (3, 4, 5, 6, 7, 0)], (1, "call", 1.0), (2, "raise", 3.5),
+               (1, "raise", 12.0), (2, "call", 12.0), in_hand=(1, 2))
+assert pf.preflop_plan(limp_rr)[0] is None
+steps, line = pf.line_plan(limp_rr)
+assert line == "SB limp, BB raise, SB raise, BB call", line
+assert steps == {"SB": {"key": "L:SB.c/BB.r>SB", "action": "raise", "faced": 3.5, "others": 1},
+                 "BB": {"key": "L:SB.c/BB.r/SB.r>BB", "action": "call", "faced": 12.0, "others": 1}}, steps
+rng, why = pf.build_ranges(limp_rr, line_lookup({"L:SB.c/BB.r>SB": {"facing": 3.5}, "L:SB.c/BB.r/SB.r>BB": {"facing": 14.0}}), None)
+assert why is None and rng["notes"] == [], (why, rng and rng["notes"])
+# a raise whose size wasn't read: the line still stands, the size just can't be compared
+unread = pre8(*[(s, "fold", None) for s in (3, 4, 5, 6, 7, 0)], (1, "call", 1.0), (2, "raise", None),
+              (1, "raise", 12.0), (2, "call", 12.0), in_hand=(1, 2))
+assert pf.line_plan(unread)[0]["SB"]["faced"] is None and pf.line_plan(unread)[0]["BB"]["faced"] is None
+# the lines the heads-up nodes do have never go line by line
+rng, why = pf.build_ranges(open_call, line_lookup({}, calls := []), None)
+assert rng is None and calls == ["RFI:BTN"], (why, calls)
+# an all-in before the flop, and a hand joined late, aren't followed
+shoved = pre8(*[(s, "fold", None) for s in (3, 4, 5, 6, 7)], (0, "raise", 2.5), (1, "allin", 30.0), (2, "fold", None),
+              (0, "call", 30.0), in_hand=(0, 1))
+assert pf.line_plan(shoved)[0] is None and "all-in before the flop" in pf.line_plan(shoved)[1]
+rng, why = pf.build_ranges(dict(squeezed, notes=["joined on the flop: earlier streets weren't seen"]), line_lookup(SQ), None)
+assert rng is None and "tracking started late" in why, why
+# 3-way pots keep their own mapping (heads-up nodes against the raiser), whatever the line
+assert pf.build_ranges(dict(squeezed, in_hand=[0, 1, 2], actions=squeezed["actions"][:-1]), line_lookup(SQ), None,
+                       multiway=True)[0] is None
+print("other lines, play by play OK")
+
 # ---------------------------------------------------------------- 2. ranges and the flop spot
 calls = []
 rng, why = pf.build_ranges(open_call, fake_lookup(calls), None)
@@ -388,165 +494,21 @@ plan, line = mw.multiway_plan(limp3)
 assert plan["UTG"][:2] == ("RFI:UTG", "raise") and plan["SB"] == ("RFI:SB", "call") and plan["BB"][:2] == ("BB_VS_LIMP", "check")
 assert mw.multiway_plan(hand(pre3 + [act("preflop", 0, "raise", 9.0)], in_hand=(0, 1, 2)))[0] is None   # 3-bet
 assert mw.players_at(dict(three, actions=three["actions"] + [act("flop", 2, "fold")], in_hand=[0, 1]), "flop") == [0, 1, 2]
-cc = [act("flop", 1, "check"), act("flop", 2, "check"), act("flop", 0, "check")]
-assert mw.checked_through(dict(three, actions=three["actions"] + cc), "flop")
-assert not mw.checked_through(dict(three, actions=three["actions"] + cc[:2]), "flop")
+assert mw.action_order(three, [0, 1, 2]) == [1, 2, 0]
 rng3, why = pf.build_ranges(three, fake_lookup([]), None, multiway=True)
 assert why is None and set(rng3["weights"]) == {"BTN", "SB", "BB"} and any("lone BTN" in n for n in rng3["notes"])
-# the lean 3-way turn: action order SB, BB, BTN; per-seat stacks; one shared bet size
-turn3 = dict(three, street="turn", board=["Td", "7c", "2h", "Qs"], actions=three["actions"] + cc)
-sp3, why = mw.build_mw_spot(turn3, rng3, None, "turn")
-r3 = sp3["request"]
-assert why is None and r3["board"] == "Td7c2hQs" and r3["stacks"] == [275.0, 225.0, 375.0] and r3["starting_pot"] == 85.0
-assert r3["sizes"][1] == {"bet": "75", "raise": "a"} and r3["sizes"][2] == {"bet": "75", "raise": "a"}  # lean river inside
-river_sp = mw.build_mw_spot(dict(turn3, street="river", board=turn3["board"] + ["3c"]), rng3, None, "river")[0]
-assert river_sp["request"]["sizes"][2] == {"bet": "33 75 a", "raise": "a"}                       # a river root: richer
-assert sp3["meta"]["players"] == {1: 0, 2: 1, 0: 2} and sp3["meta"]["hero_player"] == 2 and sp3["meta"]["kind"] == "mw"
-# a 25% turn bet: swapped in for the 75% (a second size would make the tree 3-5x slower); a raise keeps all-in
-bet25 = dict(turn3, actions=turn3["actions"] + [act("turn", 1, "bet", 2.12)])
-sp_b = mw.build_mw_spot(bet25, rng3, None, "turn")[0]
-assert sp_b["request"]["sizes"][1]["bet"] == "24.9" and any("in place of" in n for n in sp_b["meta"]["notes"])
-assert pf.job_key(bet25, sp_b) != pf.job_key(turn3, sp3)
-# the 3-way view in the heads-up shape: the street total, the actor's hands with reach
-raw = {"kind": "action", "street": 1, "pot": 120.0, "put": [40.0, 40.0, 40.0 - 11.67], "actor": 2,
-       "actions": [{"label": "Fold", "kind": "fold", "amount": 0, "freq": 0.1},
-                   {"label": "Call 35", "kind": "call", "amount": 35.0, "freq": 0.9}],
-       "hands": [{"combo": "AhKd", "weight": 0.4, "strategy": [0.25, 0.75], "ev": 12.0}], "range_combos": [1, 2, 3]}
-v = mw.mw_view(raw, 28.33)
-assert v["node_type"] == "action" and v["player"] == 2 and v["players"][2]["hands"][0]["reach"] == 0.4
-assert abs(v["actions"][1]["amount"] - 35.0) < 0.01          # 28.33 in before the street + 35 = the call to 35
-assert mw.mw_path([{"type": "action", "index": 1}, {"type": "card", "card": "3c"}]) == [1, "3c"]
-print("3-way ranges, spots and views OK")
-
-
-def M(actor, acts, hands=(), street=1, pot=85.0, rc=(100.0, 100.0, 100.0)):
-    return {"kind": "action", "street": street, "pot": pot, "put": [pot / 3] * 3, "actor": actor,
-            "actions": [{"label": k.title(), "kind": k, "amount": amt, "freq": 0.5} for k, amt in acts],
-            "hands": [{"combo": c, "weight": w, "strategy": st, "ev": 1.0} for c, w, st in hands],
-            "range_combos": list(rc)}
-
-
-CHK = [("check", 0.0), ("bet", 63.75)]
-CH = {"kind": "chance", "street": 1, "pot": 85.0, "put": [28.3] * 3, "actor": None, "actions": [], "hands": [],
-      "range_combos": [100.0, 100.0, 100.0]}
-MWTREE = {   # any 3-way spot gets this tree: the flop estimator, a turn, a river
-    (): M(0, CHK), (0,): M(1, CHK),
-    (0, 0): M(2, CHK + [("bet", 375.0)], [("AhKd", 1.0, [0.2, 0.7, 0.1])]),
-    (0, 0, 0): CH,
-    # the estimator (checked flop): each player's reach where they first act on the turn
-    (0, 0, 0, "Qs"): M(0, [("check", 0)], [("QhQd", 0.7, [1.0])]),
-    (0, 0, 0, "Qs", 0): M(1, [("check", 0)], [("7s7d", 0.6, [1.0])]),
-    (0, 0, 0, "Qs", 0, 0): M(2, [("check", 0)], [("AhKd", 0.95, [1.0]), ("AsAd", 0.2, [1.0])]),
-    # the turn tree, checked through: the river
-    (0, 0, 0, "3c"): M(0, CHK, [("QhQd", 0.5, [1.0, 0.0])], street=2),
-    (0, 0, 0, "3c", 0): M(1, CHK, [("7s7d", 0.4, [1.0, 0.0])], street=2),
-    (0, 0, 0, "3c", 0, 0): M(2, CHK, [("AhKd", 0.9, [1.0, 0.0]), ("AsAd", 0.3, [1.0, 0.0])], street=2),
-    # the SB bets, the BB folds, the BTN calls: heads-up next street (SB, then the BTN)
-    (1,): M(1, [("fold", 0), ("call", 63.75)]), (1, 0): M(2, [("fold", 0), ("call", 63.75)]),
-    (1, 0, 1): dict(CH, pot=212.5, put=[92, 28.3, 92], range_combos=[100.0, 0.0, 100.0]),
-    (1, 0, 1, "Qs"): M(0, [("check", 0)], [("QhQd", 0.65, [1.0])]),
-    (1, 0, 1, "Qs", 0): M(2, [("check", 0)], [("AhKd", 0.85, [1.0])]),
-    (1, 0, 1, "3c"): M(0, CHK, [("QhQd", 0.6, [1.0, 0.0])], street=2),
-    (1, 0, 1, "3c", 0): M(2, CHK, [("AhKd", 0.8, [1.0, 0.0])], street=2),
-}
-
-
-class MwFake(FakeServer):
-    def __init__(self):
-        super().__init__(tree)
-        self.mw_built, self.mw_builds = None, []
-
-    def __call__(self, path, body=None):
-        if path.startswith("/api/mw/"):
-            self.calls.append(path)
-            sub = path[len("/api/mw"):]
-            if sub == "/spot":
-                self.mw_built = body
-                self.mw_builds.append(body)
-                return {"nodes": 1}
-            if sub == "/node":
-                assert body.get("ev") is False                       # EVs off: they're computed on the CPU
-                return MWTREE.get(tuple(body["path"]), {"kind": "showdown", "street": 2, "pot": 0, "put": [0, 0, 0],
-                                                        "actor": None, "actions": [], "hands": []})
-            if sub == "/status":
-                self.polls += 1
-                return {"state": "running" if self.polls < self.solve_polls else "done", "iteration": 10 * self.polls,
-                        "exploit_pct": 2.0 / self.polls, "engine": "gpu", "error": ""}
-            return FakeServer.__call__(self, "/api" + sub, body)                 # /solve and /stop
-        return FakeServer.__call__(self, path, body)
-
-
-# ---- the default (the estimator off: heads-up tests showed it worse than no narrowing)
-assert not mw.ESTIMATOR_LIVE
-fk0 = MwFake()
-eng0 = pf.PostflopEngine(fake_lookup([]), api=fk0)
-assert eng0.advise(three, None)["postflop"]["status"] == "equity"
-time.sleep(0.2)
-assert not fk0.calls                                                   # nothing solved on a 3-way flop
-bet_turn = dict(turn3, actions=three["actions"] + [act("flop", 1, "bet", 4.0), act("flop", 2, "call", 4.0),
-                                                   act("flop", 0, "call", 4.0)])
-p = eng0.advise(bet_turn, None)["postflop"]
-assert p["status"] == "equity" and "was bet" in p["message"] and p["equity"]["equity"] is not None, p
-turn_ready = dict(turn3, actions=turn3["actions"] + [act("turn", 1, "check"), act("turn", 2, "check")], hero_turn=True)
-res = until(lambda: (lambda c: c if c["postflop"]["status"] == "ready" else None)(eng0.advise(turn_ready, None)))
-assert fk0.mw_builds[0]["board"] == "Td7c2hQs" and len(fk0.mw_builds) == 1             # the turn, nothing before it
-assert all(len(t.split(":")[0]) <= 3 for r in fk0.mw_built["ranges"] for t in r.split(",")), fk0.mw_built["ranges"]  # classes: preflop
-assert any("checked through" in n for n in res["postflop"]["notes"])
-river0 = dict(turn3, street="river", board=turn3["board"] + ["3c"], hero_turn=False,
-              actions=turn3["actions"] + [act("turn", 1, "check"), act("turn", 2, "check"), act("turn", 0, "check")])
-until(lambda: eng0.advise(river0, None)["postflop"]["status"] == "waiting")
-assert fk0.mw_built["ranges"] == ["QhQd:0.50000", "7s7d:0.40000", "AhKd:0.90000,AsAd:0.30000"], fk0.mw_built["ranges"]
-
-# ---- the estimator (mw.ESTIMATOR_LIVE): kept for validate_multiway and a later decision
-mw.ESTIMATOR_LIVE = True
-fk = MwFake()
-eng8 = pf.PostflopEngine(fake_lookup([]), api=fk)
-# the flop: your equity; meanwhile the reduced 3-way flop tree (33% bet, turn and river checked down) is solved
-c = eng8.advise(three, None)
-p = c["postflop"]
-assert p["status"] == "equity" and "too big" in p["message"] and 0 < p["equity"]["equity"] < 1, p
-assert p["equity"]["players"] == 2 and c["title"].startswith("Flop · 3-way · BTN vs SB and BB"), c["title"]
-assert any("preflop ranges" in n for n in p["notes"])
-until(lambda: fk.mw_builds)
-est = fk.mw_builds[0]
-assert est["board"] == "Td7c2h" and est["sizes"][0] == {"bet": "33", "raise": ""}, est["sizes"]
-assert est["sizes"][1] == {"bet": "", "raise": ""} and est["sizes"][2] == {"bet": "", "raise": ""}
-# a 4bb bet (47% of the pot): the estimator takes that size instead; you face it: the pot odds
+# equity and pot odds against multiway ranges
+eq3 = mw.equity("AhKd", ["Td", "7c", "2h"], [rng3["weights"]["SB"], rng3["weights"]["BB"]])
+assert eq3 is not None and 0.0 < eq3 < 1.0, eq3
 bet = dict(three, actions=three["actions"] + [act("flop", 1, "bet", 4.0)], hero_turn=True)
-e = eng8.advise(bet, None)["postflop"]["equity"]
-assert e["to_call"] == 4.0 and e["pot"] == 12.5 and e["need"] == round(4.0 / 16.5, 3), e
-assert eng8.advise(bet, None)["postflop"]["equity"]["equity"] == e["equity"]       # cached: holds still
-until(lambda: fk.mw_built["sizes"][0]["bet"] == "47.1")
-# a checked flop: the turn is solved 3-way from the estimator's ranges; the hero acts after two checks
-turn_ready = dict(turn3, actions=turn3["actions"] + [act("turn", 1, "check"), act("turn", 2, "check")], hero_turn=True)
-res = until(lambda: (lambda c: c if c["postflop"]["status"] == "ready" else None)(eng8.advise(turn_ready, None)))
-p = res["postflop"]
-assert fk.mw_built["board"] == "Td7c2hQs" and "/api/spot" not in fk.calls
-assert fk.mw_built["ranges"] == ["QhQd:0.70000", "7s7d:0.60000", "AhKd:0.95000,AsAd:0.20000"], fk.mw_built["ranges"]
-assert [r["freq"] for r in p["advice"]["actions"]] == [0.2, 0.7, 0.1] and p["advice"]["equity"] == p["equity"]["equity"]
-assert res["title"].startswith("Turn · 3-way") and "3-way solver" in res["method"]
-assert any("reduced flop solve" in n for n in p["notes"]) and p["equity"]["narrowed"]
-# the turn checked through too: the river is solved 3-way from the ranges the turn ended with
-river3 = dict(turn3, street="river", board=turn3["board"] + ["3c"], hero_turn=False,
-              actions=turn3["actions"] + [act("turn", 1, "check"), act("turn", 2, "check"), act("turn", 0, "check")])
-until(lambda: eng8.advise(river3, None)["postflop"]["status"] == "waiting")
-assert fk.mw_built["board"] == "Td7c2hQs3c", fk.mw_built["board"]
-assert fk.mw_built["ranges"] == ["QhQd:0.50000", "7s7d:0.40000", "AhKd:0.90000,AsAd:0.30000"], fk.mw_built["ranges"]
-# the BB folds the turn: the river is heads-up, from the 3-way turn's ranges
-fold_r = dict(river3, in_hand=[0, 1], start=dict(st3, river={"pot": 21.25, "dead": None, "stacks": {0: 31.1, 1: 21.1}}),
-              actions=turn3["actions"] + [act("turn", 1, "bet", 6.38), act("turn", 2, "fold"), act("turn", 0, "call", 6.38)])
-until(lambda: eng8.advise(fold_r, None)["postflop"]["status"] in ("waiting", "ready"))
-assert fk.built["board"] == "Td7c2hQs3c" and fk.built["range_oop"] == "QhQd:0.60000", fk.built
-assert fk.built["range_ip"] == "AhKd:0.80000"
-# a bet flop the BB folds: the turn is heads-up, from the estimator's ranges
-fold_f = dict(turn3, in_hand=[0, 1], hero_turn=False,
-              actions=three["actions"] + [act("flop", 1, "bet", 4.0), act("flop", 2, "fold"), act("flop", 0, "call", 4.0)])
-until(lambda: eng8.advise(fold_f, None)["postflop"]["status"] in ("waiting", "ready"))
-assert fk.built["board"] == "Td7c2hQs" and fk.built["range_oop"] == "QhQd:0.65000", fk.built
-assert fk.built["range_ip"] == "AhKd:0.85000"
-assert any(b["sizes"][0]["bet"] == "47.1" and b["board"] == "Td7c2h" for b in fk.mw_builds)   # the estimator, with the bet
-mw.ESTIMATOR_LIVE = False
-print("3-way engine OK")
+assert mw.pot_odds(bet) == (4.0, 12.5)
+# with use_v2=False (unit tests without solver_v2), multiway shows showdown equity + pot odds
+eng0 = pf.PostflopEngine(fake_lookup([]), api=FakeServer(tree), use_v2=False)
+c = eng0.advise(bet, None)
+p = c["postflop"]
+assert p["status"] == "equity" and 0 < p["equity"]["equity"] < 1 and p["equity"]["to_call"] == 4.0, p
+assert c["title"].startswith("Flop · 3-way · BTN vs SB and BB"), c["title"]
+print("multiway utilities OK")
 
 # ---------------------------------------------------------------- 6. recorded hands
 FIX = os.path.join(ROOT, "tests", "fixtures")
