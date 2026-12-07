@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2
 import numpy as np
 
+from . import confidence
+from . import lines
 from . import modes
 from .cards import hole_cards_to_class, HAND_INDEX
 from .overrides import Overrides
@@ -75,7 +77,7 @@ def _signature(spot, hero_class, hand=None):
     v = spot.get("villain") or {}
     sig = [spot.get("type"), spot.get("street"), spot.get("hero_pos"), round(spot.get("eff_bb") or 0, 1),
            v.get("pos"), v.get("bet"), spot.get("n_players"), hero_class,
-           [p["pos"] for p in spot.get("behind", [])]]
+           [p["pos"] for p in spot.get("behind", [])], spot.get("line")]
     if spot.get("type") == "POSTFLOP" and hand:
         # postflop advice follows the hand's actions, not just the street
         sig += [hand.get("id"), hand.get("hero"), hand.get("hero_turn"), hand.get("in_hand"),
@@ -150,7 +152,16 @@ class App:
             if self.engine.solved is None:
                 from .solved import SolvedCharts
                 self.engine.solved = SolvedCharts()
-            self.postflop = PostflopEngine(self.engine.solved.node, gtopen_dir=self.cfg.get("gtopen_dir"))
+            self.postflop = PostflopEngine(
+                self.engine.solved.node,
+                gtopen_dir=self.cfg.get("gtopen_dir"),
+                use_v2=self.cfg.get("solver_v2_enabled"),
+                v2_blueprint=self.cfg.get("solver_v2_blueprint"),
+                v2_buckets=self.cfg.get("solver_v2_buckets"),
+                v2_turn_net=self.cfg.get("solver_v2_turn_net"),
+                hu_engine=self.cfg.get("hu_postflop_engine"),
+                v2_time_ms=self.cfg.get("solver_v2_time_ms", 5000),
+            )
         return self.postflop
 
     def tick(self):
@@ -202,6 +213,9 @@ class App:
         obs = observe(st, spot)
         obs["settled"] = settled             # read once the screen stopped changing: trusted over a moving read
         hand = self.tracker.update(obs)      # every read, settled or not: bots can act between them
+        # the action so far as a chart key (multiway spots): off this frame first time round, from
+        # the tracked hand after that
+        spot["line"] = lines.resolve(spot, hand)
         if self.recording:
             self._record(img, obs, hand)
         hc = st.hero_cards or {}
@@ -287,6 +301,12 @@ class App:
                                stages={k: v[0] for k, v in modes.ICM_STAGES.items()})
             new["region"] = self.cfg.get("region")
             new["image_mode"] = bool(self.image)
+            # how far to trust the suggestion on screen (shown large next to it)
+            try:
+                new["confidence"] = confidence.rate(new.get("chart"), new.get("hero"), new.get("spot"))
+            except Exception:            # a rating must never stop a state from being published
+                traceback.print_exc()
+                new["confidence"] = None
             new["updated"] = time.time()
             self.version += 1
             new["version"] = self.version

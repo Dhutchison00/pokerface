@@ -14,6 +14,10 @@ dependency at run time and falls back to its own solver for anything missing.
 interrupted run resumes where it stopped. `export` loads the finished save and writes the
 HUD chart file. The GTOpen checkout is found from --gtopen-dir, HUD_GTOPEN_DIR or
 "gtopen_dir" in config.json.
+
+An export holds two things. The heads-up nodes the HUD's own solver also has (hud_lines), under
+the HUD's node names. And "lines" (export_lines): every decision node of the tree whose line of
+play happens often enough, multiway ones included, keyed by the action so far (see lines.py).
 """
 from __future__ import annotations
 
@@ -33,6 +37,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.environ.get("HUD_GTOPEN_CHARTS") or os.path.join(ROOT, "data", "gtopen")
 EXPORT_VERSION = 1
 PORT = 3739
+# Lines are exported generously and judged when they are looked up (solved.LINE_*): a save is
+# deleted once exported, so a stricter bar later must not need the solve again.
+LINE_EXPORT_PROB = 1e-5      # GTOpen's own "low reach" mark: below this a line isn't converged
+LINE_MAX_NODES = 250_000     # a wrong setting stops here instead of walking the whole tree
 
 
 # ---------------------------------------------------------------- game definition
@@ -265,6 +273,92 @@ def hud_lines(n, limp):
     return lines
 
 
+def _node_arrays(v, order):
+    """A node view's strategy and reach in the HUD's class order, same-kind actions merged
+    (several raise sizes): (HUD action names, strategy (A, 169), reach (169,))."""
+    import numpy as np
+    acts = [KIND_TO_HUD[a["kind"]] for a in v["actions"]]
+    g = np.array(v["strategy"], dtype=np.float64).reshape(len(acts), 169)
+    names = list(dict.fromkeys(acts))
+    strat = np.zeros((len(names), 169))
+    for i, a in enumerate(acts):
+        strat[names.index(a), order] += g[i]
+    reach = np.zeros(169)
+    reach[order] = np.array(v["reach"], dtype=np.float64)
+    return names, strat, reach
+
+
+def export_lines(srv, min_prob=LINE_EXPORT_PROB, max_nodes=LINE_MAX_NODES, log=None, ante=0.0):
+    """Every decision node whose line happens at least min_prob of the time, multiway included.
+
+    Walks the tree from the root and follows an action only while the line's probability (every
+    seat's choices so far, folds too) stays above min_prob. Each node is kept with:
+      prob   that probability
+      rare   the least likely non-fold step on the way there (0.02 = someone made a play the
+             solver makes 2% of the time). A line can be common overall and still hinge on a
+             play the solver almost never makes, and a strategy after such a play isn't
+             converged. The HUD judges both numbers when it looks a line up.
+      facing the biggest bet out, in bb (the size the node was solved for; ante: each seat's ante,
+             which GTOpen counts in what a seat has put in)
+    Returns a list of dicts sorted by key."""
+    from . import lines as L
+    order = _gtopen_to_hud_order()
+    out, todo, visited = [], [([], [], 1.0)], 0
+    while todo:
+        path, line, rare = todo.pop()
+        v = srv.api("/api/preflop/node", {"path": path})
+        if v.get("kind") != "action":
+            continue
+        visited += 1
+        if visited > max_nodes:
+            raise RuntimeError(f"more than {max_nodes:,} lines above {min_prob:g}: raise --min-line-prob")
+        if log and visited % 2000 == 0:
+            log(f"lines: {visited:,} nodes walked, {len(out):,} kept")
+        actor, prob = v["actor_pos"], float(v["branch_probability"])
+        unknown = {a["kind"] for a in v["actions"]} - set(KIND_TO_HUD)
+        if unknown:
+            raise RuntimeError(f"unknown GTOpen action kind(s) {unknown} at {path}")
+        if v.get("strategy") and v.get("reach"):
+            names, strat, reach = _node_arrays(v, order)
+            out.append({"key": L.key(line, actor), "actions": names, "strategy": strat, "reach": reach,
+                        "prob": prob, "rare": rare,
+                        "facing": max(0.0, float(max(v.get("invested") or [0.0])) - ante)})
+        seen = set()
+        for i, a in enumerate(v["actions"]):
+            kind = a["kind"]
+            if kind == "check" or kind in seen:
+                continue          # the big blind's option ends the action; a second size of the same
+            seen.add(kind)        # kind can't be told apart in a key (_walk takes the first too)
+            if prob * a["freq"] < min_prob:
+                continue
+            if kind == "fold":
+                todo.append((path + [i], line, rare))
+            else:
+                todo.append((path + [i], line + [(actor, L.GTOPEN_KIND[kind])], min(rare, float(a["freq"]))))
+    out.sort(key=lambda r: r["key"])
+    return out
+
+
+def pack_lines(recs, min_prob):
+    """The lines as three arrays for the chart file: strategies and reaches as bytes (0..255), and
+    a JSON index. Kept apart from "meta" so finding a chart doesn't mean reading this."""
+    import numpy as np
+    rows, start = [], []
+    for r in recs:
+        start.append(len(rows))
+        rows.extend(r["strategy"])
+
+    def q(a):
+        return np.round(np.clip(np.asarray(a, np.float64), 0, 1) * 255).astype(np.uint8).reshape(-1, 169)
+
+    index = {"version": 1, "min_prob": min_prob, "keys": [r["key"] for r in recs],
+             "actions": [r["actions"] for r in recs], "row": start,
+             "prob": [float(f"{r['prob']:.4g}") for r in recs], "rare": [round(r["rare"], 5) for r in recs],
+             "facing": [round(r["facing"], 3) for r in recs]}
+    return {"lines__strategy": q(rows), "lines__reach": q([r["reach"] for r in recs]),
+            "lines__index": np.frombuffer(json.dumps(index).encode(), dtype=np.uint8)}
+
+
 def _walk(srv, plan, target):
     """Follow a line from the root; returns the target's node view, or (None, reason)."""
     path, plan = [], list(plan)
@@ -289,8 +383,9 @@ def _walk(srv, plan, target):
     return None, "line too long"
 
 
-def export(n, stack, dead, limp, gtopen_dir, port=PORT, srv=None, game=None):
-    """Load the finished GTOpen save and write data/gtopen/<name>.npz for the HUD."""
+def export(n, stack, dead, limp, gtopen_dir, port=PORT, srv=None, game=None, min_line_prob=LINE_EXPORT_PROB):
+    """Load the finished GTOpen save and write data/gtopen/<name>.npz for the HUD.
+    min_line_prob: how rare a line may be and still be exported (0: heads-up nodes only)."""
     import numpy as np
     from .cards import HAND_INDEX
     from .solver import DEFAULT_PARAMS
@@ -301,7 +396,7 @@ def export(n, stack, dead, limp, gtopen_dir, port=PORT, srv=None, game=None):
             sys.exit(f"no GTOpen save {name}.gtop in {save_dir}: run `solve` first")
         with Server(gtopen_dir, os.path.join(save_dir, name + ".server.log"), port) as s:
             s.api("/api/preflop/load", {"name": name})
-            return export(n, stack, dead, limp, gtopen_dir, port, s, game)
+            return export(n, stack, dead, limp, gtopen_dir, port, s, game, min_line_prob)
     order = _gtopen_to_hud_order()
     st = srv.api("/api/preflop/status")
     result = os.path.join(gtopen_dir, "saves", "preflop", name + ".result.json")
@@ -321,14 +416,7 @@ def export(n, stack, dead, limp, gtopen_dir, port=PORT, srv=None, game=None):
         if v is None or not v.get("strategy") or not v.get("reach"):
             skipped[key] = why or v.get("strategy_note") or "no strategy"
             continue
-        acts = [KIND_TO_HUD[a["kind"]] for a in v["actions"]]
-        g = np.array(v["strategy"], dtype=np.float64).reshape(len(acts), 169)
-        names = list(dict.fromkeys(acts))            # merge same-kind actions (several raise sizes)
-        strat = np.zeros((len(names), 169))
-        for i, a in enumerate(acts):
-            strat[names.index(a), order] += g[i]
-        reach = np.zeros(169)
-        reach[order] = np.array(v["reach"], dtype=np.float64)
+        names, strat, reach = _node_arrays(v, order)
         safe = key.replace(":", "__")
         arrays[f"{safe}__strategy"] = strat.astype(np.float32)
         arrays[f"{safe}__reach"] = reach.astype(np.float32)
@@ -344,6 +432,12 @@ def export(n, stack, dead, limp, gtopen_dir, port=PORT, srv=None, game=None):
         # 4+ handed the first seat opens AA and folds 72o; short-handed (the BTN heads-up) 72o can play
         ok = (aa < 0.1 and junk > 0.9) if n >= 4 else (aa < 0.1 and junk > aa)
         assert ok, f"{first}: AA fold {aa:.2f}, 72o fold {junk:.2f}: class order or line mapping is wrong"
+    recs = []
+    if min_line_prob:
+        t0 = time.time()
+        recs = export_lines(srv, min_line_prob, log=print, ante=dead / n)
+        arrays.update(pack_lines(recs, min_line_prob))
+        print(f"lines: {len(recs):,} decision nodes above {min_line_prob:g} in {time.time() - t0:.0f}s")
     try:
         version = srv.api("/api/version")
     except Exception:
@@ -355,6 +449,8 @@ def export(n, stack, dead, limp, gtopen_dir, port=PORT, srv=None, game=None):
             "tag": modes.gtopen_tag(game), "game": modes.normalize(game),
             "params": DEFAULT_PARAMS, "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "spots": spots, "skipped": skipped}
+    if recs:
+        meta["lines"] = {"count": len(recs), "min_prob": min_line_prob}
     arrays["meta"] = np.frombuffer(json.dumps(meta).encode(), dtype=np.uint8)
     os.makedirs(OUT_DIR, exist_ok=True)
     path = os.path.join(OUT_DIR, name + ".npz")
@@ -420,6 +516,30 @@ class GtopenChart:
             self.meta = json.loads(bytes(z["meta"]).decode())
             self.z = {k: z[k] for k in z.files if k != "meta"}
         self.path = path
+        self._lines = None
+        if "lines__index" in self.z:
+            idx = json.loads(bytes(self.z.pop("lines__index")).decode())
+            self._lines = (idx, {k: i for i, k in enumerate(idx["keys"])})
+
+    @property
+    def has_lines(self):
+        return self._lines is not None
+
+    def line(self, key):
+        """An exported line (lines.key): the node as .spot() gives it, plus how often the line
+        happens ("prob"), its least likely step ("rare") and the bet it was solved for ("facing").
+        None when the export doesn't have it. The caller judges prob and rare."""
+        import numpy as np
+        if self._lines is None:
+            return None
+        idx, where = self._lines
+        i = where.get(key)
+        if i is None:
+            return None
+        acts, r0 = idx["actions"][i], idx["row"][i]
+        return {"actions": acts, "strategy": self.z["lines__strategy"][r0:r0 + len(acts)].astype(np.float32) / 255.0,
+                "reach": self.z["lines__reach"][i].astype(np.float32) / 255.0, "ev": None,
+                "prob": idx["prob"][i], "rare": idx["rare"][i], "facing": idx["facing"][i]}
 
     def spot(self, key):
         info = self.meta["spots"].get(key)
@@ -485,11 +605,23 @@ class GtopenStore:
         return self._cache[path]
 
 
+def has_lines(path):
+    """The exported chart at path holds multiway lines."""
+    import numpy as np
+    try:
+        with np.load(path) as z:
+            return "lines__index" in z.files
+    except Exception:
+        return False
+
+
 def batch(n, stacks, dead, limp, gtopen_dir, game=None, target_gap=0.02, max_iters=3000, port=PORT,
-          keep_saves=False):
+          keep_saves=False, min_line_prob=LINE_EXPORT_PROB, add_lines=False):
     """Solve and export several grid stacks in turn. With limp=True a stack whose limp tree GTOpen
     refuses (too big for memory) or can't keep on the GPU is solved without limps instead.
-    Stacks already exported are skipped, so a stopped batch picks up where it left off."""
+    Stacks already exported are skipped, so a stopped batch picks up where it left off.
+    add_lines: a stack exported without multiway lines is done again: exported afresh when its
+    GTOpen save was kept, solved again when it wasn't."""
     import ctypes
     if os.name == "nt":       # keep the PC from idle-sleeping while this process runs (no settings change)
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
@@ -504,7 +636,11 @@ def batch(n, stacks, dead, limp, gtopen_dir, game=None, target_gap=0.02, max_ite
             f.write(line + "\n")
 
     def exported(lp):
-        return os.path.exists(os.path.join(OUT_DIR, game_name(n, s, dead, lp, game) + ".npz"))
+        path = os.path.join(OUT_DIR, game_name(n, s, dead, lp, game) + ".npz")
+        return os.path.exists(path) and not (add_lines and not has_lines(path))
+
+    def saved(lp):
+        return os.path.exists(os.path.join(save_dir, game_name(n, s, dead, lp, game) + ".gtop"))
 
     log(f"batch: {n}-handed, stacks {stacks}, antes {dead}bb, limps {'on' if limp else 'off'}, "
         f"{modes.describe(game)}")
@@ -515,13 +651,16 @@ def batch(n, stacks, dead, limp, gtopen_dir, game=None, target_gap=0.02, max_ite
         t0 = time.time()
         tries = [True, False] if limp else [False]
         for lp in tries:
+            # a finished save that was kept (the result file is written when a solve ends): export it
+            # again, no solving
+            done = saved(lp) and os.path.exists(os.path.join(save_dir, game_name(n, s, dead, lp, game) + ".result.json"))
             try:
-                ok = solve(n, s, dead, lp, gtopen_dir, target_gap, max_iters, port=port, game=game)
+                ok = done or solve(n, s, dead, lp, gtopen_dir, target_gap, max_iters, port=port, game=game)
             except RuntimeError as e:
                 ok = False
                 log(f"{s}bb{' limps' if lp else ''}: {e}")
             if ok:
-                path = export(n, s, dead, lp, gtopen_dir, port, game=game)
+                path = export(n, s, dead, lp, gtopen_dir, port, game=game, min_line_prob=min_line_prob)
                 log(f"{s}bb{' limps' if lp else ''}: done in {(time.time() - t0) / 60:.0f} min -> {os.path.basename(path)}")
                 if not keep_saves:   # 2-4 GB each; the export has what the HUD uses (logs are kept)
                     gtop = os.path.join(save_dir, game_name(n, s, dead, lp, game) + ".gtop")
@@ -557,6 +696,12 @@ def main(argv=None):
     ap.add_argument("--cpu", action="store_true", help="solve on the CPU (small games only)")
     ap.add_argument("--keep-saves", action="store_true",
                     help="batch: keep each GTOpen checkpoint (2-4 GB) after exporting it")
+    ap.add_argument("--min-line-prob", type=float, default=LINE_EXPORT_PROB,
+                    help="export every line of play (multiway included) that happens at least this often; "
+                         "0 exports the heads-up nodes only")
+    ap.add_argument("--add-lines", action="store_true",
+                    help="batch: redo stacks whose export has no multiway lines (exported again from a kept "
+                         "save, solved again otherwise)")
     a = ap.parse_args(argv)
     game = modes.normalize({"mode": a.mode, "icm_stage": a.icm_stage, "rake_pct": a.rake_pct,
                             "rake_cap": a.rake_cap})
@@ -573,15 +718,17 @@ def main(argv=None):
     if a.cpu:
         os.environ["SOLVER_GPU"] = "0"
     if a.command == "batch":
-        batch(a.players, a.stack, dead, a.limp, gdir, game, a.target_gap, a.max_iters, a.port, a.keep_saves)
+        batch(a.players, a.stack, dead, a.limp, gdir, game, a.target_gap, a.max_iters, a.port, a.keep_saves,
+              a.min_line_prob, a.add_lines)
         return 0
     if a.command == "solve":
         ok = solve(a.players, a.stack, dead, a.limp, gdir, a.target_gap, a.max_iters, port=a.port,
                    allow_cpu=a.cpu, game=game)
         if ok:
-            print("wrote", export(a.players, a.stack, dead, a.limp, gdir, a.port, game=game))
+            print("wrote", export(a.players, a.stack, dead, a.limp, gdir, a.port, game=game,
+                                  min_line_prob=a.min_line_prob))
         return 0 if ok else 1
-    path = export(a.players, a.stack, dead, a.limp, gdir, a.port, game=game)
+    path = export(a.players, a.stack, dead, a.limp, gdir, a.port, game=game, min_line_prob=a.min_line_prob)
     print("wrote", path)
     return 0
 
