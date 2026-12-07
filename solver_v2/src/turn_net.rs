@@ -2224,6 +2224,7 @@ pub fn generate_turn_dataset(
                         seed: rng.next_u64(),
                         k_continuations: 4,
                         allow_oop_donk: true,
+                        carry_only: false,
                         hero_player: None,
                         hero_combo: None,
                     };
@@ -2519,6 +2520,7 @@ pub fn generate_rebel_turn_dataset(
                         seed: rng.next_u64(),
                         k_continuations: 4,
                         allow_oop_donk,
+                        carry_only: false,
                         hero_player: None,
                         hero_combo: None,
                     };
@@ -2643,6 +2645,7 @@ pub fn generate_rebel_turn_dataset(
                             seed: rng.next_u64(),
                             k_continuations: 4,
                             allow_oop_donk: true,
+                            carry_only: false,
                             hero_player: None,
                             hero_combo: None,
                         };

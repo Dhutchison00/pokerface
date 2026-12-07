@@ -872,8 +872,10 @@ class PostflopEngine:
         self._v2_cv = threading.Condition()
         self._v2_want = None                  # (v2_key, req_dict)
         self._v2_running = None               # v2_key currently running
+        self._v2_running_meta = None          # (hand_id, street, n_actions, n_players) of active job
         self._v2_results = {}                 # v2_key -> {"res": dict|None, "err": str|None, "secs": float}
         self._v2_carry = {}                   # v2_key -> carry dict
+        self._v2_street_start = {}            # (hand_id, street) -> pinned {"pot", "stacks"}
         self._v2_warm = False
         self._v2_thread = None
 
@@ -1181,10 +1183,55 @@ class PostflopEngine:
         body = json.dumps(
             {k: req.get(k) for k in ("board", "starting_pot_bb", "stacks_bb", "ranges",
                                      "actions", "rake_pct", "rake_cap_bb", "menu",
-                                     "allow_oop_donk", "preflop_key", "hero_player", "hero_combo")},
+                                     "allow_oop_donk", "carry_only", "preflop_key",
+                                     "hero_player", "hero_combo")},
             sort_keys=True,
         )
         return (hand["id"], street, hashlib.sha1(body.encode()).hexdigest()[:16])
+
+    @staticmethod
+    def _next_to_act(hand, street, seats):
+        """Return the seat index next to act on `street`, or None if betting on `street` is done."""
+        allin = set(hand.get("allin") or [])
+        folded = set()
+        bets = {s: 0.0 for s in seats}
+        high = 0.0
+        acted = set()
+        last = None
+        for a in hand.get("actions") or []:
+            if a.get("street") != street:
+                continue
+            s = a.get("seat")
+            act = a.get("action")
+            if s not in bets:
+                continue
+            if act == "fold":
+                folded.add(s)
+            else:
+                acted.add(s)
+                if act in ("bet", "raise", "call", "allin"):
+                    to = float(a.get("to") or 0.0)
+                    if to > bets[s]:
+                        bets[s] = to
+                    if to > high + 0.05:
+                        high = to
+                    if act == "allin":
+                        allin.add(s)
+            last = s
+        active = [s for s in seats if s not in folded]
+        live = [s for s in active if s not in allin]
+        if len(active) <= 1:
+            return None
+        if len(live) <= 1 and all(bets[s] >= high - 0.05 for s in live):
+            return None
+        if all(s in acted and bets[s] >= high - 0.05 for s in live):
+            return None
+        start = (seats.index(last) + 1) % len(seats) if last in seats else 0
+        for off in range(len(seats)):
+            cand = seats[(start + off) % len(seats)]
+            if cand in live and (cand not in acted or bets[cand] < high - 0.05):
+                return cand
+        return None
 
     def _advise_v2(self, hand, ranges, game, notes=None, multiway_fallback=False):
         """Solve any 2-8 way postflop spot (flop, turn, or river) via `solver_v2`, carrying exact
@@ -1206,24 +1253,49 @@ class PostflopEngine:
         carry = None
         for s in STREETS[:STREETS.index(street) + 1]:
             seats = mw.action_order(hand, players_at(hand, s))
-            if len(seats) == 2:
-                street_ms = min(self._v2_time_ms, {"flop": 3000, "turn": 4000, "river": 2000}[s])
+            is_prior = (s != street)
+            if is_prior:
+                # Completed earlier street: instant carry-only lookup on cached tree (<2ms),
+                # or bounded fast solve (<=1s) if the earlier street wasn't cached yet.
+                street_ms = min(self._v2_time_ms, 1000)
+            elif len(seats) == 2:
+                street_ms = min(self._v2_time_ms, {"flop": 2200, "turn": 1800, "river": 1000}[s])
             else:
-                street_ms = self._v2_time_ms
+                street_ms = min(self._v2_time_ms, {"flop": 2200, "turn": 2200, "river": 1200}[s])
+
+            # Pin starting pot/stacks once valid per (hand_id, street) so 0.01bb OCR median jitter
+            # never invalidates `solver_v2`'s SearchCache mid-street.
+            st_key = (hand["id"], s)
+            with self._v2_cv:
+                pinned = self._v2_street_start.get(st_key)
+            if pinned is None:
+                raw_st = (hand.get("start") or {}).get(s) or {}
+                raw_pot = raw_st.get("pot")
+                raw_stk = raw_st.get("stacks") or {}
+                if raw_pot and all(raw_stk.get(seat, raw_stk.get(str(seat))) is not None for seat in seats):
+                    pinned = {
+                        "pot": round(float(raw_pot), 2),
+                        "stacks": {seat: round(float(raw_stk.get(seat, raw_stk.get(str(seat)))), 2) for seat in seats},
+                    }
+                    with self._v2_cv:
+                        self._v2_street_start = {k: v for k, v in self._v2_street_start.items() if k[0] == hand["id"]}
+                        self._v2_street_start[st_key] = pinned
+
             req, why = v2.build_search_request(
-                hand, ranges, game, carry=carry, time_budget_ms=street_ms, street=s
+                hand, ranges, game, carry=carry, time_budget_ms=street_ms, street=s,
+                carry_only=is_prior, pinned_start=pinned,
             )
             if req is None:
                 return cant_solve(why or f"cannot build {s} request", carry)
             key = self._v2_key(hand, s, req)
 
-            if s != street:
+            if is_prior:
                 with self._v2_cv:
                     cached_carry = self._v2_carry.get(key)
                 if cached_carry is not None:
                     carry = cached_carry
                     continue
-                state, entry = self._request_v2(key, req)
+                state, entry = self._request_v2(key, req, meta=(hand["id"], s, len(req.get("actions") or []), len(seats)))
                 if state == "pending":
                     nxt = STREETS[STREETS.index(s) + 1]
                     return self._chart(
@@ -1246,7 +1318,7 @@ class PostflopEngine:
             # Current street
             eq = self._equity(hand, ranges, carry)
             pos = {seat: hand["positions"][str(seat)] for seat in seats}
-            st = (hand.get("start") or {}).get(street) or {}
+            st = pinned if pinned is not None else ((hand.get("start") or {}).get(street) or {})
             stk = st.get("stacks") or {}
             vals = [stk.get(seat, stk.get(str(seat))) for seat in seats]
             eff = min((x for x in vals if x is not None and x > 0.05), default=None)
@@ -1262,7 +1334,15 @@ class PostflopEngine:
                 "line": ranges.get("line"),
                 "source": ranges.get("source"),
             }
-            state, entry = self._request_v2(key, req)
+            # When actions have already occurred on this street and it is NOT Hero's turn, do not
+            # enqueue a wasted solve for a villain's decision node (keep any root pre-warm intact!).
+            cur_acts = req.get("actions") or []
+            if cur_acts and not hand.get("hero_turn"):
+                nxt_seat = self._next_to_act(hand, street, seats)
+                if nxt_seat is not None and nxt_seat != 0:
+                    return self._chart(hand, {"meta": base_meta}, status="waiting",
+                                       message="Waiting for another player to act", equity=eq)
+            state, entry = self._request_v2(key, req, meta=(hand["id"], s, len(cur_acts), len(seats)))
             if state == "pending":
                 return self._chart(
                     hand, {"meta": base_meta}, status="solving",
@@ -1312,16 +1392,36 @@ class PostflopEngine:
             return self._chart(hand, spot_meta, status="ready", message=None,
                                progress=prog, advice=adv, refining=False, equity=eq)
 
-    def _request_v2(self, key, req):
-        """Return ('done', entry) if already solved, else enqueue on `_v2_worker` and return ('pending', None)."""
+    def _request_v2(self, key, req, meta=None):
+        """Return ('done', entry) if already solved, else enqueue on `_v2_worker` and return ('pending', None).
+        Cooperatively cancels an obsolete in-flight solve (<30ms) unless it is a HU street-root
+        pre-warm whose cached tree will immediately serve a check action."""
+        should_cancel = False
+        srv = None
         with self._v2_cv:
             hit = self._v2_results.get(key)
             if hit is not None:
                 return "done", hit
             if self._v2_want is None or self._v2_want[0] != key:
-                self._v2_want = (key, req)
+                self._v2_want = (key, req, meta)
+                if self._v2_running is not None and self._v2_running != key:
+                    rm = self._v2_running_meta
+                    acts = req.get("actions") or []
+                    # Keep a HU root pre-warm running only if villain simply checked (on-tree cache hit).
+                    keep_hu_check = (
+                        rm is not None and meta is not None
+                        and rm[0] == meta[0] and rm[1] == meta[1]
+                        and rm[2] == 0 and rm[3] == 2 and meta[3] == 2
+                        and not req.get("carry_only")
+                        and len(acts) == 1 and acts[0].get("kind") == "check"
+                    )
+                    if not keep_hu_check:
+                        should_cancel = True
+                        srv = self._v2_server
                 self._ensure_v2_thread()
                 self._v2_cv.notify_all()
+        if should_cancel and srv is not None and hasattr(srv, "cancel"):
+            srv.cancel()
         return "pending", None
 
     def _ensure_v2_thread(self):
@@ -1356,11 +1456,17 @@ class PostflopEngine:
             with self._v2_cv:
                 while self._v2_want is None or self._v2_want[0] in self._v2_results:
                     self._v2_cv.wait()
-                key, req = self._v2_want
+                key, req, meta = self._v2_want
                 self._v2_running = key
+                self._v2_running_meta = meta
             t0 = time.time()
             try:
                 res = self._get_v2_server().search(req)
+                if isinstance(res, dict) and res.get("cancelled"):
+                    with self._v2_cv:
+                        self._v2_running = None
+                        self._v2_running_meta = None
+                    continue
                 entry = {"res": res, "err": None, "secs": time.time() - t0}
             except Exception as e:
                 entry = {"res": None, "err": f"solver_v2: {type(e).__name__}: {e}", "secs": time.time() - t0}
@@ -1368,6 +1474,7 @@ class PostflopEngine:
                 self._v2_results = {k: v for k, v in self._v2_results.items() if k[0] == key[0]}
                 self._v2_results[key] = entry
                 self._v2_running = None
+                self._v2_running_meta = None
             with self._cv:
                 self.version += 1
 

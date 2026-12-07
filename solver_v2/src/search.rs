@@ -3,8 +3,19 @@
 //! Linear External-Sampling MCCFR).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
+
+static CANCEL_SEARCH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_search_cancelled(v: bool) {
+    CANCEL_SEARCH.store(v, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_search_cancelled() -> bool {
+    CANCEL_SEARCH.load(Ordering::Relaxed)
+}
 
 use crate::blueprint::InferenceBlueprint;
 use crate::cards::{
@@ -135,6 +146,7 @@ pub struct SearchRequest {
     /// Set `false` in HU SRPs / limped / 4-bet pots where OOP is not the preflop aggressor
     /// (observed villain donks are still injected automatically via `forced_obs`).
     pub allow_oop_donk: bool,
+    pub carry_only: bool,
     pub hero_player: Option<usize>,
     pub hero_combo: Option<u16>,
 }
@@ -436,6 +448,10 @@ impl SearchRequest {
                 .get("allow_oop_donk")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            carry_only: j
+                .get("carry_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             hero_player,
             hero_combo,
         })
@@ -1940,6 +1956,9 @@ impl Subgame {
         };
 
         for round in 1..=num_rounds {
+            if is_search_cancelled() {
+                break;
+            }
             let round_end_secs = budget_secs * (round as f64 / num_rounds as f64);
             let round_end_iters = if max_iters > 0 {
                 (max_iters * round + num_rounds - 1) / num_rounds
@@ -1961,6 +1980,9 @@ impl Subgame {
                         let mut local_it = 0u64;
                         loop {
                             if (local_it & 63) == 0 {
+                                if is_search_cancelled() {
+                                    break;
+                                }
                                 if max_iters > 0
                                     && iters_ref.load(Ordering::Relaxed) >= round_end_iters
                                 {
@@ -2136,6 +2158,26 @@ impl Subgame {
             carry_ranges,
         }
     }
+
+    fn extract_carry_only(&self, obs: &[ObservedAction], elapsed_ms: f64) -> SearchResult {
+        let (street_ended, carry_ranges) = self.compute_carry_ranges(obs);
+        SearchResult {
+            iterations: self.iterations,
+            elapsed_ms,
+            num_nodes: self.nodes.len(),
+            num_leaves: 0,
+            target_player: None,
+            street_ended,
+            exploit_pct: None,
+            cache_hit: true,
+            actions: Vec::new(),
+            range_freqs: Vec::new(),
+            hero_freqs: None,
+            hero_evs_bb: None,
+            combos: Vec::new(),
+            carry_ranges,
+        }
+    }
 }
 
 pub struct SearchResult {
@@ -2158,6 +2200,25 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
+    pub fn cancelled(elapsed_ms: f64) -> Self {
+        Self {
+            iterations: 0,
+            elapsed_ms,
+            num_nodes: 0,
+            num_leaves: 0,
+            target_player: None,
+            street_ended: false,
+            exploit_pct: None,
+            cache_hit: false,
+            actions: Vec::new(),
+            range_freqs: Vec::new(),
+            hero_freqs: None,
+            hero_evs_bb: None,
+            combos: Vec::new(),
+            carry_ranges: Vec::new(),
+        }
+    }
+
     pub fn to_json(&self) -> Json {
         let mut m = BTreeMap::new();
         m.insert("iterations".into(), Json::Num(self.iterations as f64));
@@ -2416,6 +2477,48 @@ pub fn run_search_cached_with_net(
         }
     }
 
+    // 0b. Fast carry-only extraction for completed prior streets: reuse any already-solved tree
+    //     matching `key` (snapping off-tree actions to nearest solved edge in <2 ms instead of
+    //     burning 2.7-5.0s re-solving a finished street just for next-street ranges).
+    if req.carry_only {
+        if is_hu_tr && !req.actions_so_far.is_empty() {
+            for (idx, se) in cache.safe_entries.iter().enumerate().rev() {
+                if se.key != key || se.max_iterations != req.max_iterations {
+                    continue;
+                }
+                if req.actions_so_far.len() >= se.root_obs.len()
+                    && req.actions_so_far[..se.root_obs.len()] == se.root_obs[..]
+                {
+                    let se = cache.safe_entries.remove(idx);
+                    let r = se.game.extract_carry_only(
+                        &req.actions_so_far,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    cache.safe_entries.push(se);
+                    return r;
+                }
+            }
+        }
+        if let Some(idx) = cache
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.key == key && e.max_iterations == req.max_iterations)
+            .map(|(i, _)| i)
+        {
+            let entry = cache.entries.remove(idx);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let r = match &entry.tree {
+                CachedTree::Exact(g) => g.extract_carry_only(&req.actions_so_far, elapsed_ms),
+                CachedTree::FlopDl(g) => g.extract_carry_only(&req.actions_so_far, elapsed_ms),
+                CachedTree::Mccfr(s) => s.extract_carry_only(&req.actions_so_far, elapsed_ms),
+            };
+            cache.entries.push(entry);
+            return r;
+        }
+    }
+
     // 1. Scan base street-tree cache from most-recent to oldest.
     let mut hit_idx_and_node: Option<(usize, u32)> = None;
     for (idx, entry) in cache.entries.iter().enumerate().rev() {
@@ -2498,8 +2601,16 @@ pub fn run_search_cached_with_net(
                 r
             }
             CachedTree::Mccfr(sub) => {
-                let is_decision = matches!(sub.nodes[matched_nid as usize], SubNode::Decision { .. });
-                if is_decision
+                let node_player = match sub.nodes[matched_nid as usize] {
+                    SubNode::Decision { player, .. } => Some(player as usize),
+                    _ => None,
+                };
+                let is_decision = node_player.is_some();
+                let is_hero_turn = node_player.map_or(false, |np| {
+                    req.hero_player.map_or(true, |hp| hp == np)
+                });
+                if is_hero_turn
+                    && !req.carry_only
                     && req.stacks_chips.len() >= 3
                     && req.safe_resolve
                     && matched_nid != 0
@@ -2527,6 +2638,10 @@ pub fn run_search_cached_with_net(
                             cache.entries.push(entry);
                             return hu_res;
                         }
+                        if is_search_cancelled() {
+                            cache.entries.push(entry);
+                            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
                         let mut focused = Subgame::build_with_state(
                             req,
                             bp,
@@ -2536,10 +2651,13 @@ pub fn run_search_cached_with_net(
                         );
                         focused.run_mccfr_rounds(req, bp, stage2_secs, req.max_iterations, false);
                         cache.entries.push(entry);
+                        if is_search_cancelled() {
+                            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
                         return focused.extract_result(req, t0.elapsed().as_secs_f64() * 1000.0, true);
                     }
                 }
-                if !is_decision || matched_nid == sub.target_node {
+                if !is_decision || !is_hero_turn || req.carry_only || matched_nid == sub.target_node {
                     sub.target_node = matched_nid;
                     sub.extract_result(req, t0.elapsed().as_secs_f64() * 1000.0, true)
                 } else {
@@ -2553,6 +2671,10 @@ pub fn run_search_cached_with_net(
                         0
                     };
                     sub.run_mccfr_rounds(req, bp, warm_secs, warm_iters, true);
+                    if is_search_cancelled() {
+                        cache.entries.push(entry);
+                        return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
                     sub.extract_result(req, t0.elapsed().as_secs_f64() * 1000.0, true)
                 }
             }
@@ -2655,8 +2777,14 @@ pub fn run_search_cached_with_net(
             }
         }
 
+        if is_search_cancelled() {
+            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+        }
         // Standard exact_hu street-root solve (root decisions, on-menu actions, or `safe_resolve=false`).
         if let Some((game, res)) = crate::exact_hu::solve_exact_hu_game(req) {
+            if is_search_cancelled() {
+                return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+            }
             let safe_upgrade = if can_safe {
                 let frac = game.last_edge_reach_frac(&req.actions_so_far).unwrap_or(1.0);
                 if frac < LOW_REACH_SAFE_THRESH {
@@ -2682,6 +2810,9 @@ pub fn run_search_cached_with_net(
                 converged,
                 tree: CachedTree::Exact(game),
             });
+            if is_search_cancelled() {
+                return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+            }
             if let Some((safe_game, mut safe_res)) = safe_upgrade {
                 cache.insert_safe(SafeExactEntry {
                     key,
@@ -2693,6 +2824,9 @@ pub fn run_search_cached_with_net(
                 return safe_res;
             }
             return res;
+        }
+        if is_search_cancelled() {
+            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
         }
     }
 
@@ -2710,6 +2844,9 @@ pub fn run_search_cached_with_net(
                 });
                 return res;
             }
+            if is_search_cancelled() {
+                return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+            }
         }
     }
 
@@ -2721,11 +2858,16 @@ pub fn run_search_cached_with_net(
     //                             so 100% of iterations sample Hero's actual decision node cleanly!
     let mut sub = Subgame::build(req, bp);
     let budget_secs = req.time_budget_ms as f64 / 1000.0;
+    let target_is_hero = match sub.nodes[sub.target_node as usize] {
+        SubNode::Decision { player, .. } => req.hero_player.map_or(true, |hp| hp == player as usize),
+        _ => false,
+    };
     let use_two_stage_mw = req.stacks_chips.len() >= 3
         && req.safe_resolve
+        && !req.carry_only
+        && target_is_hero
         && !req.actions_so_far.is_empty()
         && sub.target_node != 0
-        && matches!(sub.nodes[sub.target_node as usize], SubNode::Decision { .. })
         && sub.target_state.is_some();
 
     if use_two_stage_mw {
@@ -2747,6 +2889,9 @@ pub fn run_search_cached_with_net(
             0
         };
         sub.run_mccfr_rounds(req, bp, stage1_secs, stage1_iters, false);
+        if is_search_cancelled() {
+            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+        }
         let narrowed = sub.compute_target_ranges(
             &req.actions_so_far,
             target_st.to_act as usize,
@@ -2769,6 +2914,9 @@ pub fn run_search_cached_with_net(
         if let Some(hu_res) = try_exact_hu_folddown(req, &target_st, &narrowed, rem_secs, t0) {
             return hu_res;
         }
+        if is_search_cancelled() {
+            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+        }
 
         let mut focused = Subgame::build_with_state(
             req,
@@ -2784,10 +2932,16 @@ pub fn run_search_cached_with_net(
             0
         };
         focused.run_mccfr_rounds(req, bp, stage2_secs, stage2_iters, false);
+        if is_search_cancelled() {
+            return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+        }
         return focused.extract_result(req, t0.elapsed().as_secs_f64() * 1000.0, false);
     }
 
     sub.run_mccfr_rounds(req, bp, budget_secs, req.max_iterations, false);
+    if is_search_cancelled() {
+        return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+    }
     let res = sub.extract_result(req, t0.elapsed().as_secs_f64() * 1000.0, false);
     cache.insert(CachedEntry {
         key,
@@ -2860,6 +3014,7 @@ fn try_exact_hu_folddown(
         seed: req.seed,
         k_continuations: req.k_continuations,
         allow_oop_donk: true,
+        carry_only: false,
         hero_player: req.hero_player.and_then(|hp| {
             if hp == s0 {
                 Some(0)

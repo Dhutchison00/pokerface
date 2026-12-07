@@ -2005,6 +2005,26 @@ impl FlopDlGame {
         (street_ended, out)
     }
 
+    pub(crate) fn extract_carry_only(&self, obs: &[ObservedAction], elapsed_ms: f64) -> SearchResult {
+        let (street_ended, carry_ranges) = self.compute_carry_ranges(obs);
+        SearchResult {
+            iterations: self.iterations,
+            elapsed_ms,
+            num_nodes: self.nodes.len(),
+            num_leaves: self.leaves.len(),
+            target_player: None,
+            street_ended,
+            exploit_pct: self.last_exploit,
+            cache_hit: true,
+            actions: Vec::new(),
+            range_freqs: Vec::new(),
+            hero_freqs: None,
+            hero_evs_bb: None,
+            combos: Vec::new(),
+            carry_ranges,
+        }
+    }
+
     pub(crate) fn extract_result(
         &mut self,
         req: &SearchRequest,
@@ -2267,6 +2287,9 @@ pub(crate) fn solve_flop_dl_game_opts(
     let mut converged = false;
 
     for it in 1..=max_iters {
+        if crate::search::is_search_cancelled() {
+            break;
+        }
         let tf = it as f64;
         let ta = tf.powf(1.5);
         let pos_d = (ta / (ta + 1.0)) as f32;
@@ -2302,6 +2325,9 @@ pub(crate) fn solve_flop_dl_game_opts(
         if req.max_iterations == 0 && t0.elapsed().as_secs_f64() >= budget_secs * 0.90 {
             break;
         }
+    }
+    if crate::search::is_search_cancelled() {
+        return None;
     }
     if last_exploit.is_none() {
         let exp = game.exploitability_pct(&r0, &r1, net, &pool);

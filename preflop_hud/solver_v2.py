@@ -625,6 +625,9 @@ class SolverV2Server:
         self.turn_net_path = turn_net_path
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
+        self._req_seq = 0
+        self._active_req_id = 0
 
     def start(self) -> dict[str, Any]:
         with self._lock:
@@ -687,14 +690,43 @@ class SolverV2Server:
                         except Exception:
                             pass
 
+    def cancel(self, req_id: int | None = None) -> bool:
+        """Cooperatively interrupt an in-flight `search` (<30 ms) without desynchronizing stdout."""
+        with self._stdin_lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return False
+            cid = self._active_req_id if req_id is None else int(req_id)
+            if cid <= 0:
+                return False
+            try:
+                proc.stdin.write(json.dumps({"cmd": "cancel", "req_id": cid}) + "\n")
+                proc.stdin.flush()
+                return True
+            except OSError:
+                return False
+
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._proc is None or self._proc.poll() is not None:
             self.start()
         with self._lock:
             assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-            self._proc.stdin.write(json.dumps(payload) + "\n")
-            self._proc.stdin.flush()
-            line = self._proc.stdout.readline()
+            send_payload = dict(payload)
+            is_search = send_payload.get("cmd") == "search"
+            with self._stdin_lock:
+                if is_search:
+                    self._req_seq += 1
+                    req_id = self._req_seq
+                    send_payload["req_id"] = req_id
+                    self._active_req_id = req_id
+                self._proc.stdin.write(json.dumps(send_payload) + "\n")
+                self._proc.stdin.flush()
+            try:
+                line = self._proc.stdout.readline()
+            finally:
+                if is_search:
+                    with self._stdin_lock:
+                        self._active_req_id = 0
             if not line:
                 err = self._proc.stderr.read() if self._proc.stderr else ""
                 raise RuntimeError(f"solver_v2 serve closed unexpectedly: {err}")
@@ -719,6 +751,8 @@ def build_search_request(
     k_continuations: int = 4,
     menu: dict[str, Any] | None = None,
     street: str | None = None,
+    carry_only: bool = False,
+    pinned_start: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Translate a tracked `preflop_hud` hand + ranges into a `solver_v2` SearchRequest (2-8 players).
     Pass `street` explicitly to solve an earlier completed street (e.g. flop) for range carry-over."""
@@ -736,7 +770,7 @@ def build_search_request(
     if 0 not in seats:
         return None, "hero not in hand"
 
-    st = (hand.get("start") or {}).get(street) or {}
+    st = pinned_start if pinned_start is not None else ((hand.get("start") or {}).get(street) or {})
     pot = st.get("pot")
     stk = st.get("stacks") or {}
     stacks = [stk.get(s, stk.get(str(s))) for s in seats]
@@ -813,6 +847,8 @@ def build_search_request(
         req["preflop_key"] = preflop_key
     if len(seats) == 2 and street == "flop" and pf_steps:
         req["allow_oop_donk"] = (last_pf_agg is not None and last_pf_agg == pos[seats[0]])
+    if carry_only:
+        req["carry_only"] = True
     if menu is not None:
         req["menu"] = menu
     return req, None

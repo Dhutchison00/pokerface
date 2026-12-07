@@ -2527,6 +2527,26 @@ impl ExactHuGame {
         (street_ended, out)
     }
 
+    pub(crate) fn extract_carry_only(&self, obs: &[ObservedAction], elapsed_ms: f64) -> SearchResult {
+        let (street_ended, carry_ranges) = self.compute_carry_ranges(obs);
+        SearchResult {
+            iterations: self.iterations,
+            elapsed_ms,
+            num_nodes: self.nodes.len(),
+            num_leaves: self.chances.len(),
+            target_player: None,
+            street_ended,
+            exploit_pct: self.last_exploit,
+            cache_hit: true,
+            actions: Vec::new(),
+            range_freqs: Vec::new(),
+            hero_freqs: None,
+            hero_evs_bb: None,
+            combos: Vec::new(),
+            carry_ranges,
+        }
+    }
+
     /// Compute the relative reach fraction (`after_sum / before_sum`) of the final observed action
     /// `obs[k-1]` in this solved base tree. Low values (`< 0.08`) indicate a rare/off-equilibrium
     /// branch where street-root solving may have drifted and Reach-Safe re-solving should trigger.
@@ -2793,6 +2813,9 @@ impl ExactHuGame {
         let mut converged = false;
 
         for it in 1..=max_iters {
+            if crate::search::is_search_cancelled() {
+                return None;
+            }
             let tf = it as f64;
             let ta = tf.powf(1.5);
             let pos_d = (ta / (ta + 1.0)) as f32;
@@ -3362,6 +3385,9 @@ fn solve_exact_hu_game_with_init(
     let r1 = game.init_weights[1].clone();
 
     for it in 1..=max_iters {
+        if crate::search::is_search_cancelled() {
+            return None;
+        }
         // Alternating fused DCFR (Brown & Sandholm 2019: alpha=1.5, beta=0 -> neg_d=0.5, gamma=3.0).
         // Short warmup prevents iter-1 uniform noise from freezing in 0-reach subtrees; cubic
         // weighting `(it - warmup)^3` mirrors `(t/(t+1))^3` discounting at zero memory cost.

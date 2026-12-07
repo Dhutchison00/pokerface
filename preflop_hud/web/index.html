@@ -771,7 +771,7 @@ async function poll() {
     setText($("statusTxt"), "server offline");
     setClass($("status"), "pill error");
   }
-  setTimeout(poll, 400);
+  setTimeout(poll, 150);
 }
 renderSpot({});
 poll();

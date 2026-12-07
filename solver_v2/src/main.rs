@@ -289,6 +289,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
 use std::io::Read;
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
     let bp = if get_arg(args, "--blueprint").is_some() {
         Some(load_inference_bp(args)?)
     } else {
@@ -299,7 +303,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut cache = SearchCache::new(3);
     // Ready handshake line
@@ -312,13 +315,60 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     stdout.flush().map_err(|e| e.to_string())?;
 
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp = match Json::parse(trimmed) {
+    // Background stdin reader so `{"cmd":"cancel","req_id":...}` interrupts an active solve in <30ms
+    // without breaking the strict 1-request -> 1-response stdout framing.
+    let queue = Arc::new((Mutex::new((VecDeque::<String>::new(), false)), Condvar::new()));
+    let active_req_id = Arc::new(AtomicU64::new(0));
+    {
+        let q = Arc::clone(&queue);
+        let active = Arc::clone(&active_req_id);
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            for line_res in stdin.lock().lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains("\"cancel\"") {
+                    if let Ok(j) = Json::parse(trimmed) {
+                        if j.get("cmd").and_then(|v| v.as_str()) == Some("cancel") {
+                            let cid = j.get("req_id").and_then(|v| v.as_usize()).unwrap_or(0) as u64;
+                            let cur = active.load(Ordering::SeqCst);
+                            if cid == 0 || (cur != 0 && cur == cid) {
+                                search::set_search_cancelled(true);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let (lock, cvar) = &*q;
+                let mut guard = lock.lock().unwrap();
+                guard.0.push_back(trimmed.to_string());
+                cvar.notify_one();
+            }
+            let (lock, cvar) = &*q;
+            let mut guard = lock.lock().unwrap();
+            guard.1 = true;
+            cvar.notify_one();
+        });
+    }
+
+    loop {
+        let trimmed = {
+            let (lock, cvar) = &*queue;
+            let mut guard = lock.lock().unwrap();
+            while guard.0.is_empty() && !guard.1 {
+                guard = cvar.wait(guard).unwrap();
+            }
+            match guard.0.pop_front() {
+                Some(s) => s,
+                None => break,
+            }
+        };
+        let resp = match Json::parse(&trimmed) {
             Ok(j) => {
                 let cmd = j.get("cmd").and_then(|v| v.as_str()).unwrap_or("search");
                 match cmd {
@@ -328,12 +378,35 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                         let _ = stdout.flush();
                         break;
                     }
-                    "search" => match SearchRequest::from_json(&j) {
-                        Ok(req) => run_search_cached_with_net(&req, bp.as_ref(), turn_net.as_ref(), &mut cache)
-                            .to_json()
-                            .to_string_compact(),
-                        Err(e) => format!("{{\"error\":\"{}\"}}", e.replace('"', "'")),
-                    },
+                    "search" => {
+                        let req_id = j.get("req_id").and_then(|v| v.as_usize()).unwrap_or(0) as u64;
+                        match SearchRequest::from_json(&j) {
+                            Ok(req) => {
+                                search::set_search_cancelled(false);
+                                active_req_id.store(req_id, Ordering::SeqCst);
+                                let t0 = Instant::now();
+                                let res = run_search_cached_with_net(
+                                    &req,
+                                    bp.as_ref(),
+                                    turn_net.as_ref(),
+                                    &mut cache,
+                                );
+                                active_req_id.store(0, Ordering::SeqCst);
+                                let was_cancelled = search::is_search_cancelled();
+                                search::set_search_cancelled(false);
+                                if was_cancelled {
+                                    format!(
+                                        "{{\"cancelled\":true,\"req_id\":{},\"elapsed_ms\":{:.1}}}",
+                                        req_id,
+                                        t0.elapsed().as_secs_f64() * 1000.0
+                                    )
+                                } else {
+                                    res.to_json().to_string_compact()
+                                }
+                            }
+                            Err(e) => format!("{{\"error\":\"{}\"}}", e.replace('"', "'")),
+                        }
+                    }
                     "preflop" => match bp.as_ref() {
                         Some(b) => {
                             let min_p = j.get("min_prob").and_then(|v| v.as_f64()).unwrap_or(1e-5);
