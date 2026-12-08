@@ -7,6 +7,7 @@ mod arena;
 mod blueprint;
 mod cards;
 mod config;
+mod cuda_gpu;
 mod eval;
 mod exact_hu;
 mod flop_dl;
@@ -306,11 +307,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut stdout = io::stdout();
     let mut cache = SearchCache::new(3);
     // Ready handshake line
+    let turn_net_gpu = turn_net.as_ref().map_or(false, |n| n.has_gpu());
     writeln!(
         stdout,
-        "{{\"ready\":true,\"has_blueprint\":{},\"has_turn_net\":{}}}",
+        "{{\"ready\":true,\"has_blueprint\":{},\"has_turn_net\":{},\"turn_net_gpu\":{}}}",
         bp.is_some(),
-        turn_net.is_some()
+        turn_net.is_some(),
+        turn_net_gpu
     )
     .map_err(|e| e.to_string())?;
     stdout.flush().map_err(|e| e.to_string())?;

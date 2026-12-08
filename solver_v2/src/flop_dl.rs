@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use crate::cards::{card_rank, card_suit, combo_cards, combo_index, format_combo, make_card, NUM_COMBOS};
 use crate::config::{StreetMenu, CHIPS_PER_BB};
+use crate::cuda_gpu::{cuda_available, GpuFlopCheckdown};
 use crate::eval::{evaluate7, init_tables};
 use crate::exact_hu::{eval_fold_side, valid_opp_denom};
 use crate::search::{soft_carry_update, ObservedAction, SearchRequest, SearchResult};
@@ -245,7 +246,7 @@ enum FlopNode {
 }
 
 #[derive(Clone)]
-struct FlopBuildState {
+pub(crate) struct FlopBuildState {
     inv: [i32; 2],
     street_bet: [i32; 2],
     high_bet: i32,
@@ -260,6 +261,8 @@ struct TurnLeafMeta {
     inv: [i32; 2],
     pot: i32,
     eff_rem: i32,
+    /// True when Flop betting included a raise/check-raise/3-bet (`num_raises >= 2`).
+    was_raised: bool,
 }
 
 /// One canonical Turn card (plus exact combo permutations for any suit-isomorphic twin Turn cards).
@@ -296,6 +299,16 @@ struct FlopWorkerScratch {
     cfv1_tmp: Vec<f64>,
     leaf_cfv0: Vec<Vec<f64>>,
     leaf_cfv1: Vec<Vec<f64>>,
+    // GPU mega-batch Stage 2 -> Stage 4 per-worker cached buffers (zero per-iter realloc).
+    gpu_den0: Vec<f64>,
+    gpu_den1: Vec<f64>,
+    gpu_eq0: Vec<f64>,
+    gpu_eq1: Vec<f64>,
+    gpu_bkt0: Vec<u16>,
+    gpu_bkt1: Vec<u16>,
+    gpu_x: Vec<f32>,
+    gpu_rows: Vec<(usize, usize, usize)>,
+    gpu_row_offset: usize,
 }
 
 impl FlopWorkerScratch {
@@ -320,6 +333,38 @@ impl FlopWorkerScratch {
             cfv1_tmp: vec![0.0; n1],
             leaf_cfv0: (0..nl).map(|_| vec![0.0; n0]).collect(),
             leaf_cfv1: (0..nl).map(|_| vec![0.0; n1]).collect(),
+            gpu_den0: Vec::new(),
+            gpu_den1: Vec::new(),
+            gpu_eq0: Vec::new(),
+            gpu_eq1: Vec::new(),
+            gpu_bkt0: Vec::new(),
+            gpu_bkt1: Vec::new(),
+            gpu_x: Vec::new(),
+            gpu_rows: Vec::new(),
+            gpu_row_offset: 0,
+        }
+    }
+}
+
+/// Reusable host-side staging buffers for GPU mega-batch Turn-leaf evaluation (lives on `FlopPool`).
+struct FlopGpuScratch {
+    acc0_all: Vec<u64>,
+    acc1_all: Vec<u64>,
+    x_all: Vec<f32>,
+    pred_all: Vec<f32>,
+    rake_all: Vec<f32>,
+    cpu_ws: TurnNetWorkspace,
+}
+
+impl FlopGpuScratch {
+    fn new() -> Self {
+        Self {
+            acc0_all: Vec::new(),
+            acc1_all: Vec::new(),
+            x_all: Vec::new(),
+            pred_all: Vec::new(),
+            rake_all: Vec::new(),
+            cpu_ws: TurnNetWorkspace::new(),
         }
     }
 }
@@ -343,6 +388,7 @@ pub(crate) struct FlopPool {
     shared: Arc<(Mutex<FlopPoolShared>, Condvar, Condvar)>,
     handles: Vec<std::thread::JoinHandle<()>>,
     inline_scratch: Mutex<FlopWorkerScratch>,
+    gpu_scratch: Mutex<FlopGpuScratch>,
 }
 
 impl FlopPool {
@@ -397,6 +443,7 @@ impl FlopPool {
             shared,
             handles,
             inline_scratch,
+            gpu_scratch: Mutex::new(FlopGpuScratch::new()),
         }
     }
 
@@ -477,7 +524,8 @@ pub(crate) struct FlopDlGame {
     target_node: u32,
     regrets: Vec<f32>,
     avg_strat: Vec<f32>,
-    pair_tables: Vec<PairTable>,
+    pair_tables: Arc<Vec<PairTable>>,
+    gpu_cd: Option<Arc<GpuFlopCheckdown>>,
     turn_groups: Vec<TurnGroup>,
     pub(crate) iterations: u64,
     pub(crate) last_exploit: Option<f64>,
@@ -529,7 +577,15 @@ impl FlopDlGame {
             let mut prev = 0i32;
 
             if facing == 0 {
-                for &pct in &menu.bet_pcts {
+                // OOP root leads (3-bet/iso pots) cap at the first 2 bet sizes (e.g. 33%/75%; OOP
+                // rarely donk-overbets 125% on Flop), keeping 3-bet pot trees compact & fast.
+                let is_oop_root_lead = p == 0 && st.acted_mask == 0 && menu.bet_pcts.len() > 2;
+                let b_slice = if is_oop_root_lead {
+                    &menu.bet_pcts[..2]
+                } else {
+                    &menu.bet_pcts[..]
+                };
+                for &pct in b_slice {
                     let raw = ((pot_now as f64) * (pct as f64) / 100.0).round() as i32;
                     let target = raw.max(min_legal);
                     if target >= snap_to || target >= max_to {
@@ -550,7 +606,15 @@ impl FlopDlGame {
                 }
             } else {
                 let base = pot_now + facing;
-                for &pct in &menu.raise_pcts {
+                // Offer full multi-sizing raises (e.g. 45% + 85%) on 1st raise / check-raise
+                // (`num_raises == 1`), and compact single-sizing on 3-bet+ (`num_raises >= 2`)
+                // so Flop trees stay compact while preserving rich check-raise sizing geometry.
+                let r_slice = if st.num_raises >= 2 && menu.raise_pcts.len() > 1 {
+                    &menu.raise_pcts[..1]
+                } else {
+                    &menu.raise_pcts[..]
+                };
+                for &pct in r_slice {
                     let add = ((base as f64) * (pct as f64) / 100.0).round() as i32;
                     let target = (st.high_bet + add).max(min_legal);
                     if target >= snap_to || target >= max_to {
@@ -838,6 +902,66 @@ impl FlopDlGame {
         groups
     }
 
+    fn build_gpu_checkdown(
+        pair_tables: &[PairTable],
+        live_cards: &[u8; 49],
+        turn_groups: &[TurnGroup],
+        n0: usize,
+        n1: usize,
+    ) -> Option<Arc<GpuFlopCheckdown>> {
+        if !cuda_available() || turn_groups.is_empty() || n0 == 0 || n1 == 0 {
+            return None;
+        }
+        let mut group_of_card = [-1i32; 52];
+        for (gi, g) in turn_groups.iter().enumerate() {
+            group_of_card[g.turn_card as usize] = gi as i32;
+        }
+        let mut off0: Vec<u32> = Vec::with_capacity(1177);
+        let mut off1: Vec<u32> = Vec::with_capacity(1177);
+        let mut pair_ga: Vec<i32> = Vec::with_capacity(1176);
+        let mut pair_gb: Vec<i32> = Vec::with_capacity(1176);
+        let mut entries0: Vec<u32> = Vec::with_capacity(1176 * n0.min(1100) * 3 / 2);
+        let mut entries1: Vec<u32> = Vec::with_capacity(1176 * n1.min(1100) * 3 / 2);
+        off0.push(0);
+        off1.push(0);
+        for a in 0..49usize {
+            let ga = group_of_card[live_cards[a] as usize];
+            for b in (a + 1)..49usize {
+                let gb = group_of_card[live_cards[b] as usize];
+                if ga < 0 && gb < 0 {
+                    continue;
+                }
+                let tbl = &pair_tables[pair_table_idx(a, b)];
+                for e in &tbl.order[0] {
+                    entries0.push(e.score);
+                    entries0.push((e.idx as u32) | ((e.same as u32) << 16));
+                    entries0.push((e.c1 as u32) | ((e.c2 as u32) << 8));
+                }
+                for e in &tbl.order[1] {
+                    entries1.push(e.score);
+                    entries1.push((e.idx as u32) | ((e.same as u32) << 16));
+                    entries1.push((e.c1 as u32) | ((e.c2 as u32) << 8));
+                }
+                off0.push((entries0.len() / 3) as u32);
+                off1.push((entries1.len() / 3) as u32);
+                pair_ga.push(ga);
+                pair_gb.push(gb);
+            }
+        }
+        GpuFlopCheckdown::try_new(
+            &entries0,
+            &entries1,
+            &off0,
+            &off1,
+            &pair_ga,
+            &pair_gb,
+            turn_groups.len(),
+            n0,
+            n1,
+        )
+        .map(Arc::new)
+    }
+
     fn build_with_options(
         req: &SearchRequest,
         use_iso: bool,
@@ -935,10 +1059,29 @@ impl FlopDlGame {
         );
 
         // Build exact 1-street Flop betting tree.
-        // Path-scoped `max_raises`: sibling branches off `actions_so_far` cap at `min(max_raises, 2)`
-        // so facing a Flop raise/3-bet unlocks deep 3-bet/4-bet responses without exploding unrelated leaves.
+        // - When solving from root (`obs.is_empty()`) or a rooted Reach-Safe subgame (`custom_init.is_some()`),
+        //   preserve the full `req.menu` (capping off-path raises at `min(max_raises, 2)`) for rich cache reuse.
+        // - On a cold mid-street solve (`!obs.is_empty()`), keep full `req.menu` on the observed path AND
+        //   inside the entire target decision subtree, while compacting already-bypassed sibling branches
+        //   (e.g. OOP donk subtrees after OOP already checked) to `[33%, 100%]` / `max_raises: 1` (~2.2x faster!).
         let mut off_path_menu = req.menu.clone();
-        off_path_menu.max_raises = off_path_menu.max_raises.min(2);
+        if !req.actions_so_far.is_empty() && custom_init.is_none() && req.allow_oop_donk {
+            // On 3-bet/iso pots (`allow_oop_donk == true`) when OOP already acted, compact bypassed
+            // sibling branches to 2 bet sizes (`[small, large]`) while keeping `max_raises >= 2`.
+            off_path_menu.bet_pcts = if req.menu.bet_pcts.len() >= 2 {
+                vec![req.menu.bet_pcts[0], *req.menu.bet_pcts.last().unwrap()]
+            } else {
+                req.menu.bet_pcts.clone()
+            };
+            off_path_menu.raise_pcts = if req.menu.raise_pcts.is_empty() {
+                Vec::new()
+            } else {
+                vec![req.menu.raise_pcts[0]]
+            };
+            off_path_menu.max_raises = off_path_menu.max_raises.min(2);
+        } else {
+            off_path_menu.max_raises = off_path_menu.max_raises.min(2);
+        }
         struct FBuilder<'a> {
             req: &'a SearchRequest,
             off_path_menu: &'a StreetMenu,
@@ -953,9 +1096,10 @@ impl FlopDlGame {
             target_node: u32,
         }
         impl<'a> FBuilder<'a> {
-            fn rec(&mut self, st: FlopBuildState, obs_idx: Option<usize>) -> u32 {
+            fn rec(&mut self, st: FlopBuildState, obs_idx: Option<usize>, in_target_sub: bool) -> u32 {
+                let is_target = obs_idx == Some(self.req.actions_so_far.len());
                 let forced = obs_idx.and_then(|k| self.req.actions_so_far.get(k));
-                let menu_here = if obs_idx.is_some() {
+                let menu_here = if obs_idx.is_some() || in_target_sub {
                     &self.req.menu
                 } else {
                     self.off_path_menu
@@ -985,10 +1129,11 @@ impl FlopDlGame {
                     pot: self.req.starting_pot_chips + st.inv[0] + st.inv[1],
                 });
 
-                if obs_idx == Some(self.req.actions_so_far.len()) {
+                if is_target {
                     self.target_node = nid;
                 }
                 let matched_ai = forced.and_then(|o| FlopDlGame::match_obs(&acts, o));
+                let child_in_target = in_target_sub || is_target;
 
                 for (ai, &act) in acts.iter().enumerate() {
                     let child_obs = match (obs_idx, matched_ai) {
@@ -1009,7 +1154,7 @@ impl FlopDlGame {
                         let mut nxt = FlopDlGame::apply(&st, self.eff, act);
                         if let Some(np) = FlopDlGame::street_continues(&nxt, self.eff) {
                             nxt.to_act = np;
-                            self.rec(nxt, child_obs)
+                            self.rec(nxt, child_obs, child_in_target)
                         } else if nxt.inv[0] >= self.eff || nxt.inv[1] >= self.eff {
                             let sd_idx = self.showdowns.len();
                             self.showdowns.push(nxt.inv);
@@ -1027,6 +1172,7 @@ impl FlopDlGame {
                                 inv: nxt.inv,
                                 pot,
                                 eff_rem,
+                                was_raised: nxt.num_raises >= 2,
                             });
                             let id = self.nodes.len() as u32;
                             self.nodes.push(FlopNode::TurnLeaf {
@@ -1071,7 +1217,15 @@ impl FlopDlGame {
             target_node: 0,
         };
         let init_obs = if is_custom { None } else { Some(0) };
-        fb.rec(init_st, init_obs);
+        fb.rec(init_st, init_obs, is_custom);
+
+        let gpu_cd = Self::build_gpu_checkdown(
+            &pair_tables,
+            &live_cards,
+            &turn_groups,
+            cards[0].len(),
+            cards[1].len(),
+        );
 
         Some(Self {
             board3,
@@ -1091,7 +1245,8 @@ impl FlopDlGame {
             target_node: fb.target_node,
             regrets: vec![0.0; fb.total_slots],
             avg_strat: vec![0.0; fb.total_slots],
-            pair_tables,
+            pair_tables: Arc::new(pair_tables),
+            gpu_cd,
             turn_groups,
             iterations: 0,
             last_exploit: None,
@@ -1248,6 +1403,335 @@ impl FlopDlGame {
         }
     }
 
+    /// GPU-accelerated mega-batch path for `eval_turn_leaves_simultaneous`:
+    ///   1. Single GPU `flop_checkdown_kernel` sweep across all active PairTables & leaves.
+    ///   2. Parallel CPU feature extraction into one contiguous mega-batch `x_all`.
+    ///   3. Single GPU `TurnValueNet` forward pass across all `ng * n_act` Turn PBSs.
+    ///   4. Parallel CPU CFV reconstruction + exact suit-isomorphism symmetrization.
+    fn eval_turn_leaves_gpu(
+        &self,
+        gpu_cd: &GpuFlopCheckdown,
+        active_leaves: &[(usize, bool, bool)],
+        leaf_r0: &[Vec<f32>],
+        leaf_r1: &[Vec<f32>],
+        net: &TurnValueNet,
+        pool: &FlopPool,
+    ) -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let nl = self.leaves.len();
+        let n_act = active_leaves.len();
+        let n0 = self.cards[0].len();
+        let n1 = self.cards[1].len();
+        let ng = self.turn_groups.len();
+        let b = net.num_buckets();
+        let d_in = net.feat_dim();
+
+        let mut gs = pool.gpu_scratch.lock().unwrap();
+        let FlopGpuScratch {
+            acc0_all,
+            acc1_all,
+            x_all,
+            pred_all,
+            rake_all,
+            cpu_ws,
+        } = &mut *gs;
+
+        let acc0_len = ng * n0 * n_act;
+        let acc1_len = ng * n1 * n_act;
+        if acc0_all.len() < acc0_len {
+            acc0_all.resize(acc0_len, 0);
+        }
+        if acc1_all.len() < acc1_len {
+            acc1_all.resize(acc1_len, 0);
+        }
+
+        // Stage 1: Exact 48-river checkdown sweep on GPU across all active PairTables & leaves.
+        let mut r0_slices: Vec<&[f32]> = Vec::with_capacity(n_act);
+        let mut r1_slices: Vec<&[f32]> = Vec::with_capacity(n_act);
+        for &(l, has0, has1) in active_leaves {
+            r0_slices.push(if has0 { &leaf_r0[l] } else { &self.init_weights[0] });
+            r1_slices.push(if has1 { &leaf_r1[l] } else { &self.init_weights[1] });
+        }
+        if !gpu_cd.eval_leaves(
+            &r0_slices,
+            &r1_slices,
+            &mut acc0_all[..acc0_len],
+            &mut acc1_all[..acc1_len],
+        ) {
+            return None;
+        }
+
+        // Stage 2: Parallel CPU feature extraction across Turn groups into one mega-batch `x_all`.
+        let nt = pool.nt.min(ng.max(1));
+        let chunk = (ng + nt - 1) / nt;
+        let groups = &self.turn_groups;
+        let num_eq_bins = net.num_eq_bins();
+
+        x_all.clear();
+        let max_rows = ng * n_act;
+        if x_all.capacity() < max_rows * d_in {
+            x_all.reserve(max_rows * d_in);
+        }
+        let acc0_slice: &[u64] = &acc0_all[..acc0_len];
+        let acc1_slice: &[u64] = &acc1_all[..acc1_len];
+        let inv44_fixed = 1.0 / (44.0 * 17592186044416.0); // 44 * 2 * 2^43
+        let x_mu = Mutex::new(&mut *x_all);
+
+        pool.execute(|tid, sc| {
+            sc.gpu_rows.clear();
+            let start = tid * chunk;
+            if start >= ng {
+                return;
+            }
+            let end = (start + chunk).min(ng);
+            let n_loc = end - start;
+            let need0 = n_loc * n_act * n0;
+            let need1 = n_loc * n_act * n1;
+            let need_x = n_loc * n_act * d_in;
+            if sc.gpu_den0.len() < need0 {
+                sc.gpu_den0.resize(need0, 0.0);
+                sc.gpu_eq0.resize(need0, 0.0);
+                sc.gpu_bkt0.resize(need0, 0);
+            }
+            if sc.gpu_den1.len() < need1 {
+                sc.gpu_den1.resize(need1, 0.0);
+                sc.gpu_eq1.resize(need1, 0.0);
+                sc.gpu_bkt1.resize(need1, 0);
+            }
+            if sc.gpu_x.len() < need_x {
+                sc.gpu_x.resize(need_x, 0.0);
+            }
+
+            let mut local_row = 0usize;
+            for lg in 0..n_loc {
+                let g_idx = start + lg;
+                let g = &groups[g_idx];
+                let tc = g.turn_card;
+                let g_acc0_base = g_idx * n0 * n_act;
+                let g_acc1_base = g_idx * n1 * n_act;
+
+                for (ai, &(l, has0, has1)) in active_leaves.iter().enumerate() {
+                    let src0: &[f32] = if has0 { &leaf_r0[l] } else { &self.init_weights[0] };
+                    let src1: &[f32] = if has1 { &leaf_r1[l] } else { &self.init_weights[1] };
+                    let r0 = &mut sc.r0_t[ai];
+                    let r1 = &mut sc.r1_t[ai];
+                    r0.copy_from_slice(src0);
+                    r1.copy_from_slice(src1);
+                    for (i, &(c1, c2)) in self.cards[0].iter().enumerate() {
+                        if c1 == tc || c2 == tc {
+                            r0[i] = 0.0;
+                        }
+                    }
+                    for (j, &(c1, c2)) in self.cards[1].iter().enumerate() {
+                        if c1 == tc || c2 == tc {
+                            r1[j] = 0.0;
+                        }
+                    }
+
+                    let off0 = (lg * n_act + ai) * n0;
+                    let off1 = (lg * n_act + ai) * n1;
+                    let den0_v = valid_opp_denom(0, r1, &self.cards, &self.same_opp);
+                    let den1_v = valid_opp_denom(1, r0, &self.cards, &self.same_opp);
+                    sc.gpu_den0[off0..off0 + n0].copy_from_slice(&den0_v);
+                    sc.gpu_den1[off1..off1 + n1].copy_from_slice(&den1_v);
+
+                    let eq0 = &mut sc.gpu_eq0[off0..off0 + n0];
+                    let bkt0 = &mut sc.gpu_bkt0[off0..off0 + n0];
+                    for i in 0..n0 {
+                        let d = den0_v[i];
+                        let eq = if d > 1e-12 {
+                            ((acc0_slice[g_acc0_base + i * n_act + ai] as f64) * inv44_fixed / d)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        eq0[i] = eq;
+                        bkt0[i] = live_turn_bucket(eq, g.hand_class[0][i], num_eq_bins);
+                    }
+
+                    let eq1 = &mut sc.gpu_eq1[off1..off1 + n1];
+                    let bkt1 = &mut sc.gpu_bkt1[off1..off1 + n1];
+                    for j in 0..n1 {
+                        let d = den1_v[j];
+                        let eq = if d > 1e-12 {
+                            ((acc1_slice[g_acc1_base + j * n_act + ai] as f64) * inv44_fixed / d)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        eq1[j] = eq;
+                        bkt1[j] = live_turn_bucket(eq, g.hand_class[1][j], num_eq_bins);
+                    }
+
+                    let meta = &self.leaves[l];
+                    let ok = extract_turn_features(
+                        b,
+                        &g.board_tex,
+                        meta.pot as f64,
+                        meta.eff_rem as f64,
+                        self.rake_pct,
+                        self.rake_cap as f64,
+                        &[&sc.gpu_bkt0[off0..off0 + n0], &sc.gpu_bkt1[off1..off1 + n1]],
+                        &[&sc.r0_t[ai], &sc.r1_t[ai]],
+                        &[&sc.gpu_den0[off0..off0 + n0], &sc.gpu_den1[off1..off1 + n1]],
+                        &[&sc.gpu_eq0[off0..off0 + n0], &sc.gpu_eq1[off1..off1 + n1]],
+                        &mut sc.gpu_x[local_row * d_in..(local_row + 1) * d_in],
+                    );
+                    if ok {
+                        sc.gpu_rows.push((lg, ai, l));
+                        local_row += 1;
+                    }
+                }
+            }
+
+            if local_row > 0 {
+                let mut guard = x_mu.lock().unwrap();
+                sc.gpu_row_offset = guard.len() / d_in;
+                guard.extend_from_slice(&sc.gpu_x[..local_row * d_in]);
+            } else {
+                sc.gpu_row_offset = 0;
+            }
+        });
+
+        let total_valid = x_all.len() / d_in;
+        let mut out0 = (0..nl).map(|_| vec![0.0f32; n0]).collect::<Vec<_>>();
+        let mut out1 = (0..nl).map(|_| vec![0.0f32; n1]).collect::<Vec<_>>();
+        if total_valid == 0 {
+            return Some((out0, out1));
+        }
+
+        // Stage 3: Single GPU mega-batch TurnValueNet forward pass across all Turn PBSs.
+        let need_pred = total_valid * 2 * b;
+        if pred_all.len() < need_pred {
+            pred_all.resize(need_pred, 0.0);
+        }
+        if rake_all.len() < total_valid {
+            rake_all.resize(total_valid, 0.0);
+        }
+        if !net.forward_batch_gpu(
+            &x_all[..total_valid * d_in],
+            total_valid,
+            &mut pred_all[..need_pred],
+            &mut rake_all[..total_valid],
+        ) {
+            net.forward_batch_cpu(
+                &x_all[..total_valid * d_in],
+                total_valid,
+                &mut pred_all[..need_pred],
+                &mut rake_all[..total_valid],
+                cpu_ws,
+            );
+        }
+
+        // Stage 4: Parallel CPU CFV reconstruction + suit-isomorphism symmetrization.
+        let pred_slice: &[f32] = &pred_all[..need_pred];
+        let sum_mu = Mutex::new((
+            (0..nl).map(|_| vec![0.0f64; n0]).collect::<Vec<_>>(),
+            (0..nl).map(|_| vec![0.0f64; n1]).collect::<Vec<_>>(),
+        ));
+
+        pool.execute(|tid, sc| {
+            let start = tid * chunk;
+            if start >= ng || sc.gpu_rows.is_empty() {
+                return;
+            }
+            for &(l, _, _) in active_leaves {
+                sc.leaf_cfv0[l].fill(0.0);
+                sc.leaf_cfv1[l].fill(0.0);
+            }
+
+            let base_row = sc.gpu_row_offset;
+            for (local_row, &(lg, ai, l)) in sc.gpu_rows.iter().enumerate() {
+                let g = &groups[start + lg];
+                let tc = g.turn_card;
+                let meta = &self.leaves[l];
+                let (_, has0, has1) = active_leaves[ai];
+                let pot_f = meta.pot as f64;
+                let pot_net = pot_f - self.rake_for_pot(pot_f);
+                let inv0_f = meta.inv[0] as f64;
+                let inv1_f = meta.inv[1] as f64;
+                let pred_row = &pred_slice[(base_row + local_row) * 2 * b..(base_row + local_row + 1) * 2 * b];
+
+                if has1 {
+                    let off0 = (lg * n_act + ai) * n0;
+                    let den0 = &sc.gpu_den0[off0..off0 + n0];
+                    let eq0 = &sc.gpu_eq0[off0..off0 + n0];
+                    let bkt0 = &sc.gpu_bkt0[off0..off0 + n0];
+                    for i in 0..n0 {
+                        let (c1, c2) = self.cards[0][i];
+                        let d = den0[i];
+                        if c1 == tc || c2 == tc || d <= 1e-12 {
+                            sc.cfv0_tmp[i] = 0.0;
+                        } else {
+                            let dv = pred_row[bkt0[i] as usize] as f64;
+                            let u_turn = eq0[i] * pot_net + pot_f * dv;
+                            sc.cfv0_tmp[i] = (u_turn - inv0_f) * d;
+                        }
+                    }
+                    let dst0 = &mut sc.leaf_cfv0[l];
+                    for i in 0..n0 {
+                        dst0[i] += sc.cfv0_tmp[i];
+                    }
+                    for twin in &g.twin_perms {
+                        let perm = &twin[0];
+                        for i in 0..n0 {
+                            dst0[i] += sc.cfv0_tmp[perm[i] as usize];
+                        }
+                    }
+                }
+
+                if has0 {
+                    let off1 = (lg * n_act + ai) * n1;
+                    let den1 = &sc.gpu_den1[off1..off1 + n1];
+                    let eq1 = &sc.gpu_eq1[off1..off1 + n1];
+                    let bkt1 = &sc.gpu_bkt1[off1..off1 + n1];
+                    for j in 0..n1 {
+                        let (c1, c2) = self.cards[1][j];
+                        let d = den1[j];
+                        if c1 == tc || c2 == tc || d <= 1e-12 {
+                            sc.cfv1_tmp[j] = 0.0;
+                        } else {
+                            let dv = pred_row[b + bkt1[j] as usize] as f64;
+                            let u_turn = eq1[j] * pot_net + pot_f * dv;
+                            sc.cfv1_tmp[j] = (u_turn - inv1_f) * d;
+                        }
+                    }
+                    let dst1 = &mut sc.leaf_cfv1[l];
+                    for j in 0..n1 {
+                        dst1[j] += sc.cfv1_tmp[j];
+                    }
+                    for twin in &g.twin_perms {
+                        let perm = &twin[1];
+                        for j in 0..n1 {
+                            dst1[j] += sc.cfv1_tmp[perm[j] as usize];
+                        }
+                    }
+                }
+            }
+
+            let mut guard = sum_mu.lock().unwrap();
+            for &(l, _, _) in active_leaves {
+                for i in 0..n0 {
+                    guard.0[l][i] += sc.leaf_cfv0[l][i];
+                }
+                for j in 0..n1 {
+                    guard.1[l][j] += sc.leaf_cfv1[l][j];
+                }
+            }
+        });
+
+        let (tot0, tot1) = sum_mu.into_inner().unwrap();
+        let inv45 = 1.0 / 45.0;
+        for l in 0..nl {
+            for i in 0..n0 {
+                out0[l][i] = (tot0[l][i] * inv45) as f32;
+            }
+            for j in 0..n1 {
+                out1[l][j] = (tot1[l][j] * inv45) as f32;
+            }
+        }
+        Some((out0, out1))
+    }
+
     /// Evaluate ALL active `TurnLeaf` nodes simultaneously across all canonical `TurnGroup`s in
     /// parallel via exact 48-river checkdown + batched `TurnValueNet` inference.
     ///
@@ -1281,6 +1765,19 @@ impl FlopDlGame {
         }
         if active_leaves.is_empty() {
             return (out0, out1);
+        }
+
+        if let Some(gpu_cd) = self.gpu_cd.as_ref() {
+            if let Some(res) = self.eval_turn_leaves_gpu(
+                gpu_cd,
+                &active_leaves,
+                leaf_r0,
+                leaf_r1,
+                net,
+                pool,
+            ) {
+                return res;
+            }
         }
 
         let ng = self.turn_groups.len();
@@ -1924,6 +2421,725 @@ impl FlopDlGame {
         Some(nid)
     }
 
+    /// Replay `obs` from Flop root to obtain the exact open `FlopBuildState` if the street is
+    /// still active (a decision node with remaining stacks); returns `None` on terminal/invalid.
+    pub(crate) fn replay_obs_state(eff: i32, obs: &[ObservedAction]) -> Option<FlopBuildState> {
+        if eff <= 0 {
+            return None;
+        }
+        let mut st = FlopBuildState {
+            inv: [0, 0],
+            street_bet: [0, 0],
+            high_bet: 0,
+            last_raise_inc: CHIPS_PER_BB,
+            num_raises: 0,
+            acted_mask: 0,
+            to_act: 0,
+        };
+        for o in obs {
+            if o.kind == ActionKind::Fold {
+                return None;
+            }
+            let p = st.to_act as usize;
+            let rem = (eff - st.inv[p]).max(0);
+            let max_to = st.street_bet[p] + rem;
+            let act = match o.kind {
+                ActionKind::Check => Action { kind: ActionKind::Check, amount: 0, pot_pct: 0.0 },
+                ActionKind::Call => {
+                    let call_to = st.high_bet.min(max_to);
+                    let kind = if call_to >= max_to { ActionKind::AllIn } else { ActionKind::Call };
+                    Action { kind, amount: call_to, pot_pct: 0.0 }
+                }
+                ActionKind::AllIn => Action { kind: ActionKind::AllIn, amount: max_to, pot_pct: 0.0 },
+                ActionKind::Bet | ActionKind::Raise => {
+                    let amt = o.to_chips.clamp(st.high_bet + 1, max_to);
+                    let kind = if amt >= max_to {
+                        ActionKind::AllIn
+                    } else if st.high_bet == 0 {
+                        ActionKind::Bet
+                    } else {
+                        ActionKind::Raise
+                    };
+                    Action { kind, amount: amt, pot_pct: 0.0 }
+                }
+                ActionKind::Fold => return None,
+            };
+            let mut nxt = Self::apply(&st, eff, act);
+            let np = Self::street_continues(&nxt, eff)?;
+            nxt.to_act = np;
+            st = nxt;
+        }
+        Some(st)
+    }
+
+    /// Return true if the final observed action in `req.actions_so_far` already lies on the default
+    /// menu at `parent_obs` (within 5% / 0.5bb tolerance) without needing off-tree injection.
+    pub(crate) fn is_last_obs_on_menu(req: &SearchRequest) -> bool {
+        let k = req.actions_so_far.len();
+        if k == 0 {
+            return true;
+        }
+        let eff = req.stacks_chips[0].min(req.stacks_chips[1]).max(0);
+        let Some(parent_st) = Self::replay_obs_state(eff, &req.actions_so_far[..k - 1]) else {
+            return true;
+        };
+        let last = &req.actions_so_far[k - 1];
+        let acts = Self::legal_actions(
+            &parent_st,
+            eff,
+            req.starting_pot_chips,
+            &req.menu,
+            req.allin_frac,
+            req.allow_oop_donk,
+            None,
+        );
+        match last.kind {
+            ActionKind::Fold => acts.iter().any(|a| a.kind == ActionKind::Fold),
+            ActionKind::Check => acts.iter().any(|a| a.kind == ActionKind::Check),
+            ActionKind::Call => acts
+                .iter()
+                .any(|a| a.kind == ActionKind::Call || a.kind == ActionKind::AllIn),
+            ActionKind::AllIn => acts.iter().any(|a| a.kind == ActionKind::AllIn),
+            ActionKind::Bet | ActionKind::Raise => acts
+                .iter()
+                .filter(|a| matches!(a.kind, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn))
+                .any(|a| (a.amount - last.to_chips).abs() <= (last.to_chips / 20).max(50)),
+        }
+    }
+
+    /// Fraction of the acting player's range taking the final observed edge in `obs`.
+    pub(crate) fn last_edge_reach_frac(&self, obs: &[ObservedAction]) -> Option<f64> {
+        let k = obs.len();
+        if k == 0 {
+            return None;
+        }
+        let mut reaches = [
+            self.init_weights[0].iter().map(|&w| w as f64).collect::<Vec<f64>>(),
+            self.init_weights[1].iter().map(|&w| w as f64).collect::<Vec<f64>>(),
+        ];
+        let mut nid = 0u32;
+        for (step, o) in obs.iter().enumerate() {
+            let FlopNode::Decision {
+                player,
+                num_actions,
+                edges_offset,
+                slot_offset,
+                ..
+            } = self.nodes[nid as usize]
+            else {
+                return None;
+            };
+            let p = player as usize;
+            let na = num_actions as usize;
+            let np = self.cards[p].len();
+            let acts = &self.actions[edges_offset as usize..edges_offset as usize + na];
+            let kids = &self.children[edges_offset as usize..edges_offset as usize + na];
+            let ai = Self::match_obs(acts, o)?;
+            let mut strat = vec![0.0f32; np * na];
+            Self::avg_or_regret_strat(
+                &self.avg_strat[slot_offset..slot_offset + np * na],
+                &self.regrets[slot_offset..slot_offset + np * na],
+                na,
+                np,
+                &mut strat,
+            );
+            let before_sum: f64 = reaches[p].iter().sum();
+            let mut after_sum = 0.0f64;
+            for li in 0..np {
+                let v = reaches[p][li] * (strat[li * na + ai] as f64);
+                reaches[p][li] = v;
+                after_sum += v;
+            }
+            if step + 1 == k {
+                return Some(if before_sum > 1e-12 { after_sum / before_sum } else { 0.0 });
+            }
+            nid = kids[ai];
+        }
+        None
+    }
+
+    /// Build a rooted Flop subgame starting at `init_st` reusing `base.pair_tables` with zero copy.
+    fn build_rooted_from_base(
+        base: &FlopDlGame,
+        req: &SearchRequest,
+        init_st: FlopBuildState,
+        init_weights: [Vec<f32>; 2],
+        obs_root_len: usize,
+    ) -> Option<Self> {
+        let mut combos = [
+            Vec::with_capacity(base.combos[0].len()),
+            Vec::with_capacity(base.combos[1].len()),
+        ];
+        let mut idx_map = [[u16::MAX; NUM_COMBOS]; 2];
+        for p in 0..2 {
+            for (li, &(cidx, _)) in base.combos[p].iter().enumerate() {
+                idx_map[p][cidx as usize] = li as u16;
+                combos[p].push((cidx, init_weights[p][li]));
+            }
+        }
+        let bmask: u64 =
+            (1u64 << base.board3[0]) | (1u64 << base.board3[1]) | (1u64 << base.board3[2]);
+        let mut live_cards = [0u8; 49];
+        let mut nl = 0usize;
+        for c in 0..52u8 {
+            if (bmask >> c) & 1 == 0 {
+                live_cards[nl] = c;
+                nl += 1;
+            }
+        }
+        let turn_groups = Self::build_turn_groups(
+            base.board3,
+            &live_cards,
+            &combos,
+            &base.cards,
+            &idx_map,
+            true,
+            req.num_threads.max(1),
+        );
+
+        struct RootBuilder<'a> {
+            req: &'a SearchRequest,
+            eff: i32,
+            combo_counts: [usize; 2],
+            nodes: Vec<FlopNode>,
+            actions: Vec<Action>,
+            children: Vec<u32>,
+            leaves: Vec<TurnLeafMeta>,
+            showdowns: Vec<[i32; 2]>,
+            total_slots: usize,
+        }
+        impl<'a> RootBuilder<'a> {
+            fn rec(&mut self, st: FlopBuildState) -> u32 {
+                let acts = FlopDlGame::legal_actions(
+                    &st,
+                    self.eff,
+                    self.req.starting_pot_chips,
+                    &self.req.menu,
+                    self.req.allin_frac,
+                    self.req.allow_oop_donk,
+                    None,
+                );
+                let na = acts.len() as u8;
+                let nid = self.nodes.len() as u32;
+                let p = st.to_act as usize;
+                let slot_off = self.total_slots;
+                self.total_slots += self.combo_counts[p] * (na as usize);
+                let edges_off = self.actions.len() as u32;
+                self.actions.extend_from_slice(&acts);
+                self.children.resize(self.children.len() + acts.len(), 0);
+                self.nodes.push(FlopNode::Decision {
+                    player: st.to_act,
+                    num_actions: na,
+                    edges_offset: edges_off,
+                    slot_offset: slot_off,
+                    pot: self.req.starting_pot_chips + st.inv[0] + st.inv[1],
+                });
+                for (ai, &act) in acts.iter().enumerate() {
+                    let cid = if act.kind == ActionKind::Fold {
+                        let id = self.nodes.len() as u32;
+                        self.nodes.push(FlopNode::TerminalFold {
+                            winner: 1 - st.to_act,
+                            inv: st.inv,
+                        });
+                        id
+                    } else {
+                        let mut nxt = FlopDlGame::apply(&st, self.eff, act);
+                        if let Some(np) = FlopDlGame::street_continues(&nxt, self.eff) {
+                            nxt.to_act = np;
+                            self.rec(nxt)
+                        } else if nxt.inv[0] >= self.eff || nxt.inv[1] >= self.eff {
+                            let sd_idx = self.showdowns.len();
+                            self.showdowns.push(nxt.inv);
+                            let id = self.nodes.len() as u32;
+                            self.nodes.push(FlopNode::TerminalShowdown { sd_idx, inv: nxt.inv });
+                            id
+                        } else {
+                            let leaf_idx = self.leaves.len();
+                            let pot = self.req.starting_pot_chips + nxt.inv[0] + nxt.inv[1];
+                            let eff_rem = (self.eff - nxt.inv[0].max(nxt.inv[1])).max(0);
+                            self.leaves.push(TurnLeafMeta {
+                                inv: nxt.inv,
+                                pot,
+                                eff_rem,
+                                was_raised: nxt.num_raises >= 2,
+                            });
+                            let id = self.nodes.len() as u32;
+                            self.nodes.push(FlopNode::TurnLeaf {
+                                leaf_idx,
+                                inv: nxt.inv,
+                                pot,
+                                eff_rem,
+                            });
+                            id
+                        }
+                    };
+                    self.children[edges_off as usize + ai] = cid;
+                }
+                nid
+            }
+        }
+
+        let mut rb = RootBuilder {
+            req,
+            eff: base.eff_stack,
+            combo_counts: [base.cards[0].len(), base.cards[1].len()],
+            nodes: Vec::with_capacity(32),
+            actions: Vec::with_capacity(96),
+            children: Vec::with_capacity(96),
+            leaves: Vec::with_capacity(8),
+            showdowns: Vec::with_capacity(4),
+            total_slots: 0,
+        };
+        rb.rec(init_st);
+
+        let gpu_cd = if base.gpu_cd.is_some()
+            && turn_groups.len() == base.turn_groups.len()
+            && turn_groups
+                .iter()
+                .zip(base.turn_groups.iter())
+                .all(|(a, b)| a.turn_card == b.turn_card)
+        {
+            base.gpu_cd.as_ref().map(Arc::clone)
+        } else {
+            Self::build_gpu_checkdown(
+                &base.pair_tables,
+                &live_cards,
+                &turn_groups,
+                base.cards[0].len(),
+                base.cards[1].len(),
+            )
+        };
+
+        Some(Self {
+            board3: base.board3,
+            starting_pot: base.starting_pot,
+            eff_stack: base.eff_stack,
+            rake_pct: base.rake_pct,
+            rake_cap: base.rake_cap,
+            combos,
+            cards: base.cards.clone(),
+            init_weights,
+            same_opp: base.same_opp.clone(),
+            nodes: rb.nodes,
+            actions: rb.actions,
+            children: rb.children,
+            leaves: rb.leaves,
+            showdowns: rb.showdowns,
+            target_node: 0,
+            regrets: vec![0.0; rb.total_slots],
+            avg_strat: vec![0.0; rb.total_slots],
+            pair_tables: Arc::clone(&base.pair_tables),
+            gpu_cd,
+            turn_groups,
+            iterations: 0,
+            last_exploit: None,
+            converged: false,
+            safe_opp_reach: None,
+            root_obs_len: obs_root_len,
+            is_safe_resolved: true,
+        })
+    }
+
+    /// Extract exact Reach-Safe context `(hero_reach, opp_prior, v_alt_cfv)` right BEFORE
+    /// `acting_opp` took the final observed action (at the end of `parent_obs`).
+    fn extract_safe_context(
+        &self,
+        parent_obs: &[ObservedAction],
+        acting_opp: usize,
+        net: &TurnValueNet,
+        num_threads: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let hero = 1 - acting_opp;
+        let mut reaches = [
+            self.init_weights[0].iter().map(|&w| w as f64).collect::<Vec<f64>>(),
+            self.init_weights[1].iter().map(|&w| w as f64).collect::<Vec<f64>>(),
+        ];
+        let mut opp_acted_before = false;
+        let mut nid = 0u32;
+
+        for o in parent_obs {
+            let FlopNode::Decision {
+                player,
+                num_actions,
+                edges_offset,
+                slot_offset,
+                ..
+            } = self.nodes[nid as usize]
+            else {
+                return None;
+            };
+            let p = player as usize;
+            if p == acting_opp {
+                opp_acted_before = true;
+            }
+            let na = num_actions as usize;
+            let np = self.cards[p].len();
+            let acts = &self.actions[edges_offset as usize..edges_offset as usize + na];
+            let kids = &self.children[edges_offset as usize..edges_offset as usize + na];
+            let ai = Self::match_obs(acts, o)?;
+            let mut strat = vec![0.0f32; np * na];
+            Self::avg_or_regret_strat(
+                &self.avg_strat[slot_offset..slot_offset + np * na],
+                &self.regrets[slot_offset..slot_offset + np * na],
+                na,
+                np,
+                &mut strat,
+            );
+            let before_sum: f64 = reaches[p].iter().sum();
+            let mut next_r = vec![0.0f64; np];
+            let mut after_sum = 0.0f64;
+            for li in 0..np {
+                let v = reaches[p][li] * (strat[li * na + ai] as f64);
+                next_r[li] = v;
+                after_sum += v;
+            }
+            if p == hero {
+                if before_sum > 1e-12 && after_sum / before_sum >= 1e-4 {
+                    reaches[p] = next_r;
+                } else {
+                    soft_carry_update(&mut reaches[p], &next_r, before_sum, after_sum);
+                }
+            } else {
+                soft_carry_update(&mut reaches[p], &next_r, before_sum, after_sum);
+            }
+            nid = kids[ai];
+        }
+
+        match self.nodes[nid as usize] {
+            FlopNode::Decision { player, .. } if player as usize == acting_opp => {}
+            _ => return None,
+        }
+
+        let norm_vec = |src: &[f64], fallback: &[f32]| -> Vec<f32> {
+            let mx = src.iter().copied().fold(0.0f64, f64::max);
+            if mx > 1e-12 {
+                src.iter().map(|&v| (v / mx) as f32).collect()
+            } else {
+                let fmx = fallback.iter().copied().fold(0.0f32, f32::max).max(1e-12);
+                fallback.iter().map(|&v| v / fmx).collect()
+            }
+        };
+        let hero_reach = norm_vec(&reaches[hero], &self.init_weights[hero]);
+        let mut opp_prior = norm_vec(&reaches[acting_opp], &self.init_weights[acting_opp]);
+        if !opp_acted_before {
+            let fmx = self.init_weights[acting_opp].iter().copied().fold(0.0f32, f32::max).max(1e-12);
+            opp_prior = self.init_weights[acting_opp].iter().map(|&v| v / fmx).collect();
+        }
+
+        let (r0_p, r1_p): (&[f32], &[f32]) = if acting_opp == 0 {
+            (&opp_prior, &hero_reach)
+        } else {
+            (&hero_reach, &opp_prior)
+        };
+        let mut node_strats = vec![Vec::new(); self.nodes.len()];
+        let mut leaf_r0 = (0..self.leaves.len()).map(|_| vec![0.0f32; self.cards[0].len()]).collect::<Vec<_>>();
+        let mut leaf_r1 = (0..self.leaves.len()).map(|_| vec![0.0f32; self.cards[1].len()]).collect::<Vec<_>>();
+        let mut sd_r0 = (0..self.showdowns.len()).map(|_| vec![0.0f32; self.cards[0].len()]).collect::<Vec<_>>();
+        let mut sd_r1 = (0..self.showdowns.len()).map(|_| vec![0.0f32; self.cards[1].len()]).collect::<Vec<_>>();
+        self.push_reaches(
+            nid, r0_p, r1_p, true, &mut node_strats, &mut leaf_r0, &mut leaf_r1, &mut sd_r0, &mut sd_r1,
+        );
+        let pool = FlopPool::new(
+            num_threads.max(1),
+            self.leaves.len(),
+            self.cards[0].len(),
+            self.cards[1].len(),
+            net.num_buckets(),
+            net.feat_dim(),
+        );
+        let (l0, l1) = self.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, net, &pool);
+        let (s0, s1) = self.eval_showdowns_simultaneous(&sd_r0, &sd_r1, &pool);
+        let lcfv = if acting_opp == 0 { &l0 } else { &l1 };
+        let scfv = if acting_opp == 0 { &s0 } else { &s1 };
+        let v_alt_cfv = self.eval_avg_tree(
+            nid, acting_opp, &opp_prior, &hero_reach, &node_strats, lcfv, scfv, true, None,
+        );
+        Some((hero_reach, opp_prior, v_alt_cfv))
+    }
+
+    /// Solve a HU Flop subgame rooted directly at `obs_root = &req.actions_so_far[..obs_root_len]`
+    /// using **Reach-Safe / Maxmargin Subgame Re-solving** (Brown & Sandholm 2017) backed by `TurnValueNet`.
+    /// Dramatically faster (2-4 Turn leaves vs 12-19) and provably safe vs off-tree Villain Flop XRs & 3-bets!
+    pub(crate) fn solve_reach_safe_subgame(
+        base: &FlopDlGame,
+        req: &SearchRequest,
+        net: &TurnValueNet,
+        obs_root_len: usize,
+        budget_secs: f64,
+    ) -> Option<(FlopDlGame, SearchResult)> {
+        if obs_root_len == 0 || obs_root_len > req.actions_so_far.len() {
+            return None;
+        }
+        let t0 = Instant::now();
+        let obs_root = &req.actions_so_far[..obs_root_len];
+        let init_st = Self::replay_obs_state(base.eff_stack, obs_root)?;
+        let hero = init_st.to_act as usize;
+        let opp = 1 - hero;
+        let pot_norm = (base.starting_pot + 2 * init_st.inv[0].min(init_st.inv[1]))
+            .max(base.starting_pot)
+            .max(1) as f64;
+
+        let (hero_reach, opp_prior, v_alt_cfv) =
+            base.extract_safe_context(&obs_root[..obs_root_len - 1], opp, net, req.num_threads)?;
+
+        let init_weights = if hero == 0 {
+            [hero_reach.clone(), opp_prior.clone()]
+        } else {
+            [opp_prior.clone(), hero_reach.clone()]
+        };
+        let mut game = Self::build_rooted_from_base(base, req, init_st, init_weights, obs_root_len)?;
+
+        let n_opp = game.cards[opp].len();
+        let hero_denom = valid_opp_denom(opp, &hero_reach, &game.cards, &game.same_opp);
+        let opp_prior_sum: f64 = opp_prior.iter().map(|&w| w as f64).sum();
+        if opp_prior_sum <= 1e-12 {
+            return None;
+        }
+
+        let pool = FlopPool::new(
+            req.num_threads.max(1),
+            game.leaves.len(),
+            game.cards[0].len(),
+            game.cards[1].len(),
+            net.num_buckets(),
+            net.feat_dim(),
+        );
+        let max_iters: u64 = if req.max_iterations > 0 { req.max_iterations } else { 360 };
+        let target_pct = req.target_exploit_pct.unwrap_or(TARGET_FLOP_EXPLOIT_PCT).max(1e-4);
+        let check_every: u64 = 30;
+        let warmup_iters: u64 = 5;
+
+        let mut node_strats = vec![Vec::new(); game.nodes.len()];
+        let mut leaf_r0 = (0..game.leaves.len()).map(|_| vec![0.0f32; game.cards[0].len()]).collect::<Vec<_>>();
+        let mut leaf_r1 = (0..game.leaves.len()).map(|_| vec![0.0f32; game.cards[1].len()]).collect::<Vec<_>>();
+        let mut sd_r0 = (0..game.showdowns.len()).map(|_| vec![0.0f32; game.cards[0].len()]).collect::<Vec<_>>();
+        let mut sd_r1 = (0..game.showdowns.len()).map(|_| vec![0.0f32; game.cards[1].len()]).collect::<Vec<_>>();
+
+        let mut gadget_reg = vec![[0.0f32; 2]; n_opp];
+        let mut gadget_avg = vec![[0.0f32; 2]; n_opp];
+        let mut p_enter = vec![0.5f32; n_opp];
+        let mut r_opp_enter = vec![0.0f32; n_opp];
+        let mut v_alt_shift: f64 = 0.0;
+        let mut shift_locked = false;
+        let mut avg_start_iter: u64 = warmup_iters;
+
+        let mut iters_done = 0u64;
+        let mut last_exploit: Option<f64> = None;
+        let mut converged = false;
+
+        for it in 1..=max_iters {
+            if crate::search::is_search_cancelled() {
+                return None;
+            }
+            let tf = it as f64;
+            let ta = tf.powf(1.5);
+            let pos_d = (ta / (ta + 1.0)) as f32;
+            let neg_d = 0.5f32;
+            let w = if it > avg_start_iter {
+                ((it - avg_start_iter) as f32).powi(3)
+            } else {
+                0.0
+            };
+
+            let mut enter_sum = 0.0f64;
+            for o in 0..n_opp {
+                let r_out = gadget_reg[o][0].max(0.0);
+                let r_in = gadget_reg[o][1].max(0.0);
+                let pe = if r_out + r_in > 0.0 { r_in / (r_out + r_in) } else { 0.5 };
+                p_enter[o] = pe;
+                let re = opp_prior[o] * pe;
+                r_opp_enter[o] = re;
+                enter_sum += re as f64;
+            }
+            if enter_sum <= 1e-8 * opp_prior_sum {
+                for o in 0..n_opp {
+                    p_enter[o] = 0.5;
+                    r_opp_enter[o] = opp_prior[o] * 0.5;
+                }
+            }
+
+            let (r0_cur, r1_cur): (&[f32], &[f32]) = if hero == 0 {
+                (&hero_reach, &r_opp_enter)
+            } else {
+                (&r_opp_enter, &hero_reach)
+            };
+            // Alternating DCFR+ (matching ExactHuGame::solve_reach_safe_subgame):
+            // 1) Hero traverses & updates regrets against Opponent's current entering range.
+            game.push_reaches(
+                0, r0_cur, r1_cur, false, &mut node_strats, &mut leaf_r0, &mut leaf_r1, &mut sd_r0, &mut sd_r1,
+            );
+            let (lcfv0_h, lcfv1_h) = game.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, net, &pool);
+            let (scfv0_h, scfv1_h) = game.eval_showdowns_simultaneous(&sd_r0, &sd_r1, &pool);
+            if hero == 0 {
+                game.backward_cfr(0, 0, r0_cur, r1_cur, &node_strats, &lcfv0_h, &scfv0_h, w, pos_d, neg_d);
+            } else {
+                game.backward_cfr(0, 1, r0_cur, r1_cur, &node_strats, &lcfv1_h, &scfv1_h, w, pos_d, neg_d);
+            }
+            // 2) Re-push reaches with Hero's UPDATED strategy so Opponent + Gadget see Hero's new response!
+            game.push_reaches(
+                0, r0_cur, r1_cur, false, &mut node_strats, &mut leaf_r0, &mut leaf_r1, &mut sd_r0, &mut sd_r1,
+            );
+            let (lcfv0_o, lcfv1_o) = game.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, net, &pool);
+            let (scfv0_o, scfv1_o) = game.eval_showdowns_simultaneous(&sd_r0, &sd_r1, &pool);
+            let ev_enter = if opp == 0 {
+                game.backward_cfr(0, 0, r0_cur, r1_cur, &node_strats, &lcfv0_o, &scfv0_o, w, pos_d, neg_d)
+            } else {
+                game.backward_cfr(0, 1, r0_cur, r1_cur, &node_strats, &lcfv1_o, &scfv1_o, w, pos_d, neg_d)
+            };
+
+            let mut max_gap = f64::NEG_INFINITY;
+            for o in 0..n_opp {
+                if opp_prior[o] > 1e-7 && hero_denom[o] > 1e-12 {
+                    let g = (ev_enter[o] as f64 - v_alt_cfv[o] as f64) / hero_denom[o];
+                    if g > max_gap {
+                        max_gap = g;
+                    }
+                }
+            }
+            if !shift_locked && it <= 50 && max_gap.is_finite() {
+                if v_alt_shift < 0.0 && max_gap > 0.002 * pot_norm {
+                    v_alt_shift = 0.0;
+                    shift_locked = true;
+                    avg_start_iter = it;
+                    game.avg_strat.fill(0.0);
+                    for g in &mut gadget_avg { *g = [0.0, 0.0]; }
+                    for g in &mut gadget_reg { *g = [0.0, 0.0]; }
+                } else if v_alt_shift == 0.0
+                    && it >= 12
+                    && it <= 24
+                    && enter_sum < 0.02 * opp_prior_sum
+                    && max_gap < -0.002 * pot_norm
+                {
+                    v_alt_shift = (max_gap - 0.005 * pot_norm).min(0.0);
+                    avg_start_iter = it;
+                    game.avg_strat.fill(0.0);
+                    for g in &mut gadget_avg { *g = [0.0, 0.0]; }
+                    for g in &mut gadget_reg { *g = [0.0, 0.0]; }
+                }
+            }
+
+            for o in 0..n_opp {
+                let pe = p_enter[o];
+                let po = 1.0 - pe;
+                let v_out = v_alt_cfv[o] + (v_alt_shift * hero_denom[o]) as f32;
+                let v_in = ev_enter[o];
+                let v_node = po * v_out + pe * v_in;
+                let r0 = gadget_reg[o][0];
+                gadget_reg[o][0] = (if r0 > 0.0 { r0 * pos_d } else { r0 * neg_d }) + (v_out - v_node);
+                let r1 = gadget_reg[o][1];
+                gadget_reg[o][1] = (if r1 > 0.0 { r1 * pos_d } else { r1 * neg_d }) + (v_in - v_node);
+                if w > 0.0 && opp_prior[o] > 0.0 {
+                    let ww = opp_prior[o] * w;
+                    gadget_avg[o][0] += ww * po;
+                    gadget_avg[o][1] += ww * pe;
+                }
+            }
+            iters_done = it;
+
+            if it >= check_every && (it % check_every == 0) {
+                let mut r_opp_cur = vec![0.0f32; n_opp];
+                for o in 0..n_opp {
+                    let s0 = gadget_avg[o][0].max(0.0);
+                    let s1 = gadget_avg[o][1].max(0.0);
+                    let pe_avg = if s0 + s1 > 0.0 { s1 / (s0 + s1) } else { p_enter[o] };
+                    r_opp_cur[o] = opp_prior[o] * pe_avg;
+                }
+                let (a0, a1): (&[f32], &[f32]) = if hero == 0 {
+                    (&hero_reach, &r_opp_cur)
+                } else {
+                    (&r_opp_cur, &hero_reach)
+                };
+                game.push_reaches(
+                    0, a0, a1, true, &mut node_strats, &mut leaf_r0, &mut leaf_r1, &mut sd_r0, &mut sd_r1,
+                );
+                let (la0, la1) = game.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, net, &pool);
+                let (sa0, sa1) = game.eval_showdowns_simultaneous(&sd_r0, &sd_r1, &pool);
+                let (l_hero, l_opp) = if hero == 0 { (&la0, &la1) } else { (&la1, &la0) };
+                let (s_hero, s_opp) = if hero == 0 { (&sa0, &sa1) } else { (&sa1, &sa0) };
+
+                let br_opp = game.eval_avg_tree(0, opp, &opp_prior, &hero_reach, &node_strats, l_opp, s_opp, true, None);
+                let eq_opp = game.eval_avg_tree(0, opp, &opp_prior, &hero_reach, &node_strats, l_opp, s_opp, false, None);
+                let br_hero = game.eval_avg_tree(0, hero, &hero_reach, &r_opp_cur, &node_strats, l_hero, s_hero, true, None);
+                let eq_hero = game.eval_avg_tree(0, hero, &hero_reach, &r_opp_cur, &node_strats, l_hero, s_hero, false, None);
+
+                let mut opp_gap_sum = 0.0f64;
+                let mut opp_excess_sum = 0.0f64;
+                let mut tot_pairs = 0.0f64;
+                let mut enter_pairs = 0.0f64;
+                for o in 0..n_opp {
+                    let w_o = opp_prior[o] as f64;
+                    if w_o <= 0.0 || hero_denom[o] <= 1e-12 {
+                        continue;
+                    }
+                    tot_pairs += w_o * hero_denom[o];
+                    enter_pairs += (r_opp_cur[o] as f64) * hero_denom[o];
+                    let v_out = (v_alt_cfv[o] as f64) + v_alt_shift * hero_denom[o];
+                    let pe_avg = if opp_prior[o] > 0.0 { (r_opp_cur[o] / opp_prior[o]) as f64 } else { 0.0 };
+                    let br_g = v_out.max(br_opp[o] as f64);
+                    let eq_g = (1.0 - pe_avg) * v_out + pe_avg * (eq_opp[o] as f64);
+                    opp_gap_sum += w_o * (br_g - eq_g).max(0.0);
+                    let excess = (br_opp[o] as f64) - (v_alt_cfv[o] as f64);
+                    if excess > 0.0 {
+                        opp_excess_sum += w_o * excess;
+                    }
+                }
+                let mut hero_gap_sum = 0.0f64;
+                for h in 0..hero_reach.len() {
+                    let w_h = hero_reach[h] as f64;
+                    if w_h > 0.0 {
+                        hero_gap_sum += w_h * ((br_hero[h] as f64) - (eq_hero[h] as f64)).max(0.0);
+                    }
+                }
+                let opp_expl = if tot_pairs > 1e-12 { (opp_gap_sum / tot_pairs) / pot_norm * 100.0 } else { 0.0 };
+                let hero_expl = if enter_pairs > 1e-9 * tot_pairs.max(1e-12) {
+                    (hero_gap_sum / enter_pairs) / pot_norm * 100.0
+                } else {
+                    100.0
+                };
+                let gadget_expl = 0.5 * (opp_expl + hero_expl);
+                let _ = opp_excess_sum;
+                last_exploit = Some(gadget_expl);
+                let min_iters = (avg_start_iter + 60).min(max_iters);
+                if gadget_expl <= target_pct && it >= min_iters {
+                    converged = true;
+                    break;
+                }
+            }
+
+            if req.max_iterations == 0 && t0.elapsed().as_secs_f64() >= budget_secs * 0.90 {
+                break;
+            }
+        }
+
+        let mut r_opp_avg = vec![0.0f32; n_opp];
+        let mut r_avg_sum = 0.0f64;
+        for o in 0..n_opp {
+            let s0 = gadget_avg[o][0].max(0.0);
+            let s1 = gadget_avg[o][1].max(0.0);
+            let pe_avg = if s0 + s1 > 0.0 { s1 / (s0 + s1) } else { p_enter[o] };
+            let v = opp_prior[o] * pe_avg;
+            r_opp_avg[o] = v;
+            r_avg_sum += v as f64;
+        }
+        if r_avg_sum <= 1e-8 * opp_prior_sum {
+            r_opp_avg = opp_prior.clone();
+        } else {
+            let mx = r_opp_avg.iter().copied().fold(0.0f32, f32::max).max(1e-12);
+            for v in &mut r_opp_avg {
+                *v /= mx;
+            }
+        }
+
+        game.iterations = iters_done;
+        game.last_exploit = last_exploit;
+        game.converged = converged;
+        game.safe_opp_reach = Some(r_opp_avg);
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let res = game.extract_result(req, net, 0, elapsed_ms, false, Some(&pool));
+        Some((game, res))
+    }
+
     fn compute_carry_ranges(&self, obs: &[ObservedAction]) -> (bool, Vec<Vec<(String, f32)>>) {
         let mut carry: [Vec<f64>; 2] = [
             self.init_weights[0].iter().map(|&w| w as f64).collect(),
@@ -2164,23 +3380,40 @@ impl FlopDlGame {
                     (0..na).map(|a| strat[li * na + a] as f64).collect()
                 };
 
-                if !self.is_safe_resolved && has_evs && (well_converged || opp_rel_reach < 0.04) && na > 1 {
+                if has_evs && na > 1 {
                     let best_ev = evs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let ev_tol = if min_rel_reach < 0.05 {
-                        (0.02 * node_pot_bb).max(0.25)
-                    } else {
-                        (0.08 * node_pot_bb).max(1.0)
-                    };
                     let mut keep_sum = 0.0f64;
                     let mut pruned = false;
-                    for a in 0..na {
-                        if best_ev - evs[a] > ev_tol {
-                            if probs[a] > 0.0 {
-                                probs[a] = 0.0;
-                                pruned = true;
-                            }
+                    if !self.is_safe_resolved && (well_converged || opp_rel_reach < 0.04) {
+                        let ev_tol = if min_rel_reach < 0.05 {
+                            (0.02 * node_pot_bb).max(0.25)
                         } else {
-                            keep_sum += probs[a];
+                            (0.08 * node_pot_bb).max(1.0)
+                        };
+                        for a in 0..na {
+                            if best_ev - evs[a] > ev_tol {
+                                if probs[a] > 0.0 {
+                                    probs[a] = 0.0;
+                                    pruned = true;
+                                }
+                            } else {
+                                keep_sum += probs[a];
+                            }
+                        }
+                    } else if self.is_safe_resolved {
+                        // On Reach-Safe Flop nodes, preserve MDF Fold/Call defense while pruning
+                        // grossly dominated aggressive Raise/AllIn blunders.
+                        let agg_tol = (0.12 * node_pot_bb).max(2.0);
+                        for a in 0..na {
+                            let is_agg = matches!(actions[a].kind, ActionKind::Raise | ActionKind::AllIn);
+                            if is_agg && best_ev - evs[a] > agg_tol {
+                                if probs[a] > 0.0 {
+                                    probs[a] = 0.0;
+                                    pruned = true;
+                                }
+                            } else {
+                                keep_sum += probs[a];
+                            }
                         }
                     }
                     if pruned {
@@ -2233,6 +3466,85 @@ impl FlopDlGame {
             hero_evs_bb,
             combos: combos_out,
             carry_ranges,
+        }
+    }
+
+    /// Warm-continue DCFR+ directly on this solved tree's existing `regrets` and `avg_strat`
+    /// without rebuilding `pair_tables` or `turn_groups` (used on cache hits whose initial root
+    /// solve had not yet converged below `0.5%` exploitability).
+    pub(crate) fn continue_solve(
+        &mut self,
+        req: &SearchRequest,
+        net: &TurnValueNet,
+        budget_secs: f64,
+    ) {
+        if self.converged || self.is_safe_resolved {
+            return;
+        }
+        let t0 = Instant::now();
+        let nt = req.num_threads.max(1);
+        let target_exploit_pct = req.target_exploit_pct.unwrap_or(TARGET_FLOP_EXPLOIT_PCT).max(1e-4);
+        let max_total: u64 = 240;
+        let check_every: u64 = 30;
+        let warmup_iters: u64 = 5;
+
+        let pool = FlopPool::new(
+            nt,
+            self.leaves.len(),
+            self.cards[0].len(),
+            self.cards[1].len(),
+            net.num_buckets(),
+            net.feat_dim(),
+        );
+        let r0 = self.init_weights[0].clone();
+        let r1 = self.init_weights[1].clone();
+        let mut node_strats = vec![Vec::new(); self.nodes.len()];
+        let mut leaf_r0 = (0..self.leaves.len()).map(|_| vec![0.0f32; self.cards[0].len()]).collect::<Vec<_>>();
+        let mut leaf_r1 = (0..self.leaves.len()).map(|_| vec![0.0f32; self.cards[1].len()]).collect::<Vec<_>>();
+        let mut sd_r0 = (0..self.showdowns.len()).map(|_| vec![0.0f32; self.cards[0].len()]).collect::<Vec<_>>();
+        let mut sd_r1 = (0..self.showdowns.len()).map(|_| vec![0.0f32; self.cards[1].len()]).collect::<Vec<_>>();
+
+        let start_it = self.iterations + 1;
+        for it in start_it..=max_total {
+            if crate::search::is_search_cancelled() {
+                break;
+            }
+            let tf = it as f64;
+            let ta = tf.powf(1.5);
+            let pos_d = (ta / (ta + 1.0)) as f32;
+            let neg_d = 0.5f32;
+            let w = if it > warmup_iters {
+                ((it - warmup_iters) as f32).powi(3)
+            } else {
+                0.0
+            };
+            self.push_reaches(
+                0, &r0, &r1, false, &mut node_strats, &mut leaf_r0, &mut leaf_r1, &mut sd_r0, &mut sd_r1,
+            );
+            let (lcfv0, lcfv1) = self.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, net, &pool);
+            let (scfv0, scfv1) = self.eval_showdowns_simultaneous(&sd_r0, &sd_r1, &pool);
+            self.backward_cfr(0, 0, &r0, &r1, &node_strats, &lcfv0, &scfv0, w, pos_d, neg_d);
+            self.backward_cfr(0, 1, &r0, &r1, &node_strats, &lcfv1, &scfv1, w, pos_d, neg_d);
+            self.iterations = it;
+
+            if it % check_every == 0 {
+                let exp = self.exploitability_pct(&r0, &r1, net, &pool);
+                self.last_exploit = Some(exp);
+                if exp <= target_exploit_pct && it >= 80 {
+                    self.converged = true;
+                    break;
+                }
+            }
+            if t0.elapsed().as_secs_f64() >= budget_secs * 0.90 {
+                break;
+            }
+        }
+        if !self.converged && !crate::search::is_search_cancelled() {
+            let exp = self.exploitability_pct(&r0, &r1, net, &pool);
+            self.last_exploit = Some(exp);
+            if exp <= target_exploit_pct {
+                self.converged = true;
+            }
         }
     }
 }
@@ -2353,6 +3665,7 @@ pub(crate) struct RebelTurnLeaf {
     pub eff_chips: i32,
     pub ranges: [Vec<(u16, f32)>; 2],
     pub is_aggressive: bool,
+    pub was_raised: bool,
     pub pair_mass_frac: f64,
 }
 
@@ -2427,7 +3740,8 @@ pub(crate) fn extract_rebel_turn_leaves(
         let s1: f64 = leaf_r1[li].iter().map(|&v| v as f64).sum();
         let f0 = s0 / init0_sum;
         let f1 = s1 / init1_sum;
-        if f0 < 0.004 || f1 < 0.004 {
+        let min_mass = if meta.was_raised { 0.002 } else { 0.004 };
+        if f0 < min_mass || f1 < min_mass {
             continue;
         }
         // Normalize max weight to 1.0 and keep combos down to 5e-4 relative so counterfactual
@@ -2458,7 +3772,8 @@ pub(crate) fn extract_rebel_turn_leaves(
             pot_chips: meta.pot,
             eff_chips: meta.eff_rem,
             ranges: [rng0, rng1],
-            is_aggressive: meta.pot >= game.starting_pot * 2,
+            is_aggressive: meta.was_raised || meta.pot >= game.starting_pot * 2,
+            was_raised: meta.was_raised,
             pair_mass_frac: f0 * f1,
         });
     }
@@ -2564,5 +3879,189 @@ mod tests {
         let res2 = game.extract_result(&req2, &net, nid2, 0.5, true, None);
         assert!(res2.street_ended);
         assert_eq!(res2.carry_ranges.len(), 2);
+    }
+
+    #[test]
+    fn test_flop_dl_reach_safe_vs_offtree_xr_and_parent_cache() {
+        // Use exact zero-sum checkdown TurnValueNet so the test verifies strict mathematical
+        // Reach-Safe / Maxmargin convergence (<0.5%) without random untrained-net non-zero-sum bias.
+        let net = TurnValueNet::new_zero(24, 32, 2);
+        let mut cache = crate::search::SearchCache::new(4);
+        // Step 1: Hero IP solves Flop facing OOP check (root tree cached with max_raises=2).
+        let j1 = Json::parse(
+            r#"{
+                "board": "Kd6cTd",
+                "starting_pot_bb": 4.5,
+                "stacks_bb": [197.75, 197.75],
+                "ranges": [
+                    "KK,TT,66,KQs,KJs,KTs,K9s,QJs,JTs,T9s,98s,AdQd,AdJd,8d7d,7d5d",
+                    "AA,KK,QQ,JJ,TT,66,AKs,AQs,KQs,KJs,Kc6d,QJs,JTs,T9s,AdQd,AdJd,72o"
+                ],
+                "allow_oop_donk": false,
+                "actions": [{"kind": "check"}],
+                "hero_player": 1,
+                "hero_combo": "Kc6d",
+                "safe_resolve": true,
+                "max_iterations": 240,
+                "num_threads": 4
+            }"#,
+        )
+        .unwrap();
+        let req1 = SearchRequest::from_json(&j1).unwrap();
+        let res1 = crate::search::run_search_cached_with_net(&req1, None, Some(&net), &mut cache);
+        assert_eq!(res1.target_player, Some(1));
+        assert!(res1.hero_freqs.is_some());
+
+        // Step 2: Hero bets 1.13bb (25%, on-menu!) and OOP makes a massive off-tree 40bb check-raise
+        // (max_raises dynamically becomes 3!). Must reuse cached parent Flop tree via
+        // `matches_parent`, run Reach-Safe subgame cleanly (<0.8% exploit), and defend near MDF!
+        let j2 = Json::parse(
+            r#"{
+                "board": "Kd6cTd",
+                "starting_pot_bb": 4.5,
+                "stacks_bb": [197.75, 197.75],
+                "ranges": [
+                    "KK,TT,66,KQs,KJs,KTs,K9s,QJs,JTs,T9s,98s,AdQd,AdJd,8d7d,7d5d",
+                    "AA,KK,QQ,JJ,TT,66,AKs,AQs,KQs,KJs,Kc6d,QJs,JTs,T9s,AdQd,AdJd,72o"
+                ],
+                "allow_oop_donk": false,
+                "actions": [
+                    {"kind": "check"},
+                    {"kind": "bet", "to_bb": 1.13},
+                    {"kind": "raise", "to_bb": 40.0}
+                ],
+                "hero_player": 1,
+                "hero_combo": "Kc6d",
+                "safe_resolve": true,
+                "max_iterations": 240,
+                "num_threads": 4
+            }"#,
+        )
+        .unwrap();
+        let req2 = SearchRequest::from_json(&j2).unwrap();
+        assert_eq!(req2.menu.max_raises, 3);
+        let res2 = crate::search::run_search_cached_with_net(&req2, None, Some(&net), &mut cache);
+        assert_eq!(res2.target_player, Some(1));
+        assert!(res2.hero_freqs.is_some());
+        assert!(res2.actions.iter().any(|a| a.kind == ActionKind::Call));
+        assert!(res2.actions.iter().any(|a| a.kind == ActionKind::Raise));
+        let expl2 = res2.exploit_pct.unwrap_or(99.0);
+        assert!(expl2 < 0.5, "Reach-Safe Flop XR gadget exploitability too high: {:.3}%", expl2);
+        let fold_idx = res2.actions.iter().position(|a| a.kind == ActionKind::Fold).expect("fold");
+        let defend_freq = 1.0 - res2.range_freqs[fold_idx];
+        let mdf = 6.76 / (6.76 + 40.0);
+        assert!(
+            defend_freq >= mdf * 0.90,
+            "Reach-Safe Flop XR must defend near/above MDF ({:.3}); got {:.4}",
+            mdf, defend_freq
+        );
+        // Carry extraction after Hero calls 40.0bb should hit safe_flop_entries in <20ms!
+        let mut req3 = req2.clone();
+        req3.actions_so_far.push(ObservedAction { kind: ActionKind::Call, to_chips: 4000 });
+        req3.carry_only = true;
+        let res3 = crate::search::run_search_cached_with_net(&req3, None, Some(&net), &mut cache);
+        assert!(res3.cache_hit);
+        assert!(res3.street_ended);
+        assert_eq!(res3.carry_ranges.len(), 2);
+    }
+
+    #[test]
+    fn test_flop_dl_gpu_matches_cpu_exact() {
+        if !crate::cuda_gpu::cuda_available() {
+            return;
+        }
+        use crate::json::Json;
+        let mut net_gpu = TurnValueNet::new_random(10, 128, 2, 20261207);
+        assert!(net_gpu.enable_gpu());
+        let net_cpu = TurnValueNet::new_random(10, 128, 2, 20261207);
+
+        let j = Json::parse(
+            r#"{
+                "board": "Kd6cTd",
+                "starting_pot_bb": 6.0,
+                "stacks_bb": [100.0, 100.0],
+                "ranges": [
+                    "KK,TT,66,AKs,AQs,KQs,KJs,KTs,QJs,JTs,T9s,98s,AdQd,AdJd,8d7d",
+                    "AA,KK,QQ,JJ,TT,66,AKs,AQs,KQs,KJs,QJs,JTs,T9s,AdQd,AdJd,72o"
+                ],
+                "allow_oop_donk": true,
+                "max_iterations": 20,
+                "num_threads": 4
+            }"#,
+        )
+        .unwrap();
+        let req = SearchRequest::from_json(&j).unwrap();
+        let mut g_gpu = FlopDlGame::build_with_options(&req, true, None).expect("gpu game");
+        assert!(g_gpu.gpu_cd.is_some());
+        let mut g_cpu = FlopDlGame::build_with_options(&req, true, None).expect("cpu game");
+        g_cpu.gpu_cd = None;
+
+        // Compare single-iteration leaf CFVs directly between GPU and CPU paths!
+        let nl = g_gpu.leaves.len();
+        let leaf_r0 = vec![g_gpu.init_weights[0].clone(); nl];
+        let leaf_r1 = vec![g_gpu.init_weights[1].clone(); nl];
+        let pool_gpu = FlopPool::new(4, nl, g_gpu.cards[0].len(), g_gpu.cards[1].len(), net_gpu.num_buckets(), net_gpu.feat_dim());
+        let pool_cpu = FlopPool::new(4, nl, g_cpu.cards[0].len(), g_cpu.cards[1].len(), net_cpu.num_buckets(), net_cpu.feat_dim());
+        let (gpu0, gpu1) = g_gpu.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, &net_gpu, &pool_gpu);
+        let (cpu0, cpu1) = g_cpu.eval_turn_leaves_simultaneous(&leaf_r0, &leaf_r1, &net_cpu, &pool_cpu);
+        let mut max_rel = 0.0f32;
+        for l in 0..nl {
+            for (a, b) in gpu0[l].iter().zip(cpu0[l].iter()) {
+                let denom = a.abs().max(b.abs()).max(10.0);
+                max_rel = max_rel.max((a - b).abs() / denom);
+            }
+            for (a, b) in gpu1[l].iter().zip(cpu1[l].iter()) {
+                let denom = a.abs().max(b.abs()).max(10.0);
+                max_rel = max_rel.max((a - b).abs() / denom);
+            }
+        }
+        assert!(
+            max_rel < 5e-4,
+            "GPU vs CPU Flop leaf CFV mismatch: max_rel={}",
+            max_rel
+        );
+
+        // Also compare solved 20-iter strategy frequencies!
+        let mut r0_g = g_gpu.init_weights[0].clone();
+        let mut r1_g = g_gpu.init_weights[1].clone();
+        let mut ns_g = vec![Vec::new(); g_gpu.nodes.len()];
+        let mut lr0_g = vec![vec![0.0f32; g_gpu.cards[0].len()]; nl];
+        let mut lr1_g = vec![vec![0.0f32; g_gpu.cards[1].len()]; nl];
+        let mut sr0_g = vec![vec![0.0f32; g_gpu.cards[0].len()]; g_gpu.showdowns.len()];
+        let mut sr1_g = vec![vec![0.0f32; g_gpu.cards[1].len()]; g_gpu.showdowns.len()];
+        let mut ns_c = vec![Vec::new(); g_cpu.nodes.len()];
+        let mut lr0_c = vec![vec![0.0f32; g_cpu.cards[0].len()]; nl];
+        let mut lr1_c = vec![vec![0.0f32; g_cpu.cards[1].len()]; nl];
+        let mut sr0_c = vec![vec![0.0f32; g_cpu.cards[0].len()]; g_cpu.showdowns.len()];
+        let mut sr1_c = vec![vec![0.0f32; g_cpu.cards[1].len()]; g_cpu.showdowns.len()];
+        for it in 1..=20u64 {
+            let ta = (it as f64).powf(1.5);
+            let pos_d = (ta / (ta + 1.0)) as f32;
+            let w = if it > 5 { ((it - 5) as f32).powi(3) } else { 0.0 };
+            g_gpu.push_reaches(0, &r0_g, &r1_g, false, &mut ns_g, &mut lr0_g, &mut lr1_g, &mut sr0_g, &mut sr1_g);
+            let (lg0, lg1) = g_gpu.eval_turn_leaves_simultaneous(&lr0_g, &lr1_g, &net_gpu, &pool_gpu);
+            let (sg0, sg1) = g_gpu.eval_showdowns_simultaneous(&sr0_g, &sr1_g, &pool_gpu);
+            g_gpu.backward_cfr(0, 0, &r0_g, &r1_g, &ns_g, &lg0, &sg0, w, pos_d, 0.5);
+            g_gpu.backward_cfr(0, 1, &r0_g, &r1_g, &ns_g, &lg1, &sg1, w, pos_d, 0.5);
+            g_gpu.iterations = it;
+
+            g_cpu.push_reaches(0, &r0_g, &r1_g, false, &mut ns_c, &mut lr0_c, &mut lr1_c, &mut sr0_c, &mut sr1_c);
+            let (lc0, lc1) = g_cpu.eval_turn_leaves_simultaneous(&lr0_c, &lr1_c, &net_cpu, &pool_cpu);
+            let (sc0, sc1) = g_cpu.eval_showdowns_simultaneous(&sr0_c, &sr1_c, &pool_cpu);
+            g_cpu.backward_cfr(0, 0, &r0_g, &r1_g, &ns_c, &lc0, &sc0, w, pos_d, 0.5);
+            g_cpu.backward_cfr(0, 1, &r0_g, &r1_g, &ns_c, &lc1, &sc1, w, pos_d, 0.5);
+            g_cpu.iterations = it;
+        }
+        let _ = (&mut r0_g, &mut r1_g);
+        let r_gpu = g_gpu.extract_result(&req, &net_gpu, 0, 0.0, false, Some(&pool_gpu));
+        let r_cpu = g_cpu.extract_result(&req, &net_cpu, 0, 0.0, false, Some(&pool_cpu));
+        assert_eq!(r_gpu.range_freqs.len(), r_cpu.range_freqs.len());
+        for (a, b) in r_gpu.range_freqs.iter().zip(r_cpu.range_freqs.iter()) {
+            assert!(
+                (a - b).abs() < 2e-3,
+                "GPU vs CPU 20-iter root freq mismatch: gpu={} cpu={}",
+                a, b
+            );
+        }
     }
 }

@@ -379,12 +379,13 @@ impl SearchRequest {
                 .iter()
                 .filter(|a| matches!(a.kind, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn))
                 .count();
-            // Rich polarized HU Flop menu (`25%` range bet / `67%` geometric / `125%` overbet +
-            // `60%` raise) matching GTOpen/GTO Wizard geometry; unlocks 3-bet depth when already
+            // Rich polarized HU Flop menu (`25%` range c-bet / `67%` geometric / `125%` overbet +
+            // crisp `50%` ~3.5x raise) matching GTOpen/GTO Wizard geometry while keeping `flop_dl`
+            // leaf count compact (7 leaves SRP / 11 leaves 3bp); unlocks 3-bet depth when already
             // facing a Flop raise. Node-level SPR gating prevents absurd >4x pot jams.
             StreetMenu {
                 bet_pcts: vec![25.0, 67.0, 125.0],
-                raise_pcts: vec![60.0],
+                raise_pcts: vec![50.0],
                 bet_allin: true,
                 raise_allin: true,
                 max_raises: if flop_agg_seen >= 2 { 3 } else { 2 },
@@ -2350,6 +2351,24 @@ impl SearchRootKey {
             safe_resolve: req.safe_resolve,
         }
     }
+    fn matches_parent(&self, child: &Self) -> bool {
+        self.board == child.board
+            && self.starting_pot_chips == child.starting_pot_chips
+            && self.stacks_chips == child.stacks_chips
+            && self.ranges == child.ranges
+            && self.preflop_key == child.preflop_key
+            && self.menu.bet_pcts == child.menu.bet_pcts
+            && self.menu.raise_pcts == child.menu.raise_pcts
+            && self.menu.bet_allin == child.menu.bet_allin
+            && self.menu.max_raises <= child.menu.max_raises
+            && self.rake_pct_bits == child.rake_pct_bits
+            && self.rake_cap_chips == child.rake_cap_chips
+            && self.allin_frac_bits == child.allin_frac_bits
+            && self.k_continuations == child.k_continuations
+            && self.allow_oop_donk == child.allow_oop_donk
+            && self.target_exploit_bits == child.target_exploit_bits
+            && self.safe_resolve == child.safe_resolve
+    }
 }
 
 enum CachedTree {
@@ -2373,6 +2392,13 @@ struct SafeExactEntry {
     game: crate::exact_hu::ExactHuGame,
 }
 
+struct SafeFlopEntry {
+    key: SearchRootKey,
+    root_obs: Vec<ObservedAction>,
+    max_iterations: u64,
+    game: crate::flop_dl::FlopDlGame,
+}
+
 /// Relative opponent edge reach below which an on-tree HU Turn/River branch is treated as
 /// degenerate zero-reach (`<0.5%`) and re-solved via Reach-Safe / Maxmargin. Healthy on-tree
 /// branches (`>=0.5%`) keep `G_base`'s converged joint multi-sizing equilibrium, while 100%
@@ -2385,10 +2411,11 @@ const LOW_REACH_SAFE_THRESH: f64 = 0.001;
 
 /// Small LRU cache of solved street trees held by `solver_v2 serve` so consecutive actions on
 /// the same street and next-street carry-range queries reuse the already-solved tree in <20ms,
-/// plus a dedicated Reach-Safe / Maxmargin subgame cache for off-tree & low-reach lines.
+/// plus dedicated Reach-Safe / Maxmargin subgame caches for off-tree & low-reach lines.
 pub struct SearchCache {
     entries: Vec<CachedEntry>,
     safe_entries: Vec<SafeExactEntry>,
+    safe_flop_entries: Vec<SafeFlopEntry>,
     capacity: usize,
 }
 
@@ -2397,6 +2424,7 @@ impl SearchCache {
         Self {
             entries: Vec::with_capacity(capacity.max(1)),
             safe_entries: Vec::with_capacity(4),
+            safe_flop_entries: Vec::with_capacity(4),
             capacity: capacity.max(1),
         }
     }
@@ -2424,6 +2452,20 @@ impl SearchCache {
         }
         self.safe_entries.push(entry);
     }
+
+    fn insert_safe_flop(&mut self, entry: SafeFlopEntry) {
+        if let Some(pos) = self
+            .safe_flop_entries
+            .iter()
+            .position(|e| e.key == entry.key && e.root_obs == entry.root_obs)
+        {
+            self.safe_flop_entries.remove(pos);
+        }
+        if self.safe_flop_entries.len() >= 4 {
+            self.safe_flop_entries.remove(0);
+        }
+        self.safe_flop_entries.push(entry);
+    }
 }
 
 /// Execute parallel real-time depth-limited k-continuation subgame search with solved-tree reuse
@@ -2449,7 +2491,7 @@ pub fn run_search_cached_with_net(
     let is_hu_tr = req.stacks_chips.len() == 2 && (req.board.len() == 4 || req.board.len() == 5);
     let is_hu_flop = req.stacks_chips.len() == 2 && req.board.len() == 3;
 
-    // 0. Check Reach-Safe subgame cache first for HU Turn/River lines rooted at an off-tree / rare action.
+    // 0. Check Reach-Safe subgame caches first for HU Turn/River & HU Flop off-tree / rare lines.
     if is_hu_tr && req.safe_resolve && !req.actions_so_far.is_empty() {
         let mut safe_hit: Option<(usize, u32)> = None;
         for (idx, se) in cache.safe_entries.iter().enumerate().rev() {
@@ -2476,6 +2518,38 @@ pub fn run_search_cached_with_net(
             return r;
         }
     }
+    if is_hu_flop && turn_net.is_some() && req.safe_resolve && !req.actions_so_far.is_empty() {
+        let mut safe_hit: Option<(usize, u32)> = None;
+        for (idx, se) in cache.safe_flop_entries.iter().enumerate().rev() {
+            if !se.key.matches_parent(&key) || se.max_iterations != req.max_iterations {
+                continue;
+            }
+            if req.actions_so_far.len() >= se.root_obs.len()
+                && req.actions_so_far[..se.root_obs.len()] == se.root_obs[..]
+            {
+                let tail = &req.actions_so_far[se.root_obs.len()..];
+                if let Some(nid) = se.game.try_match_path(tail) {
+                    safe_hit = Some((idx, nid));
+                    break;
+                }
+            }
+        }
+        if let Some((idx, matched_nid)) = safe_hit {
+            let net = turn_net.unwrap();
+            let mut se = cache.safe_flop_entries.remove(idx);
+            let mut r = se.game.extract_result(
+                req,
+                net,
+                matched_nid,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                true,
+                None,
+            );
+            r.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            cache.safe_flop_entries.push(se);
+            return r;
+        }
+    }
 
     // 0b. Fast carry-only extraction for completed prior streets: reuse any already-solved tree
     //     matching `key` (snapping off-tree actions to nearest solved edge in <2 ms instead of
@@ -2483,7 +2557,7 @@ pub fn run_search_cached_with_net(
     if req.carry_only {
         if is_hu_tr && !req.actions_so_far.is_empty() {
             for (idx, se) in cache.safe_entries.iter().enumerate().rev() {
-                if se.key != key || se.max_iterations != req.max_iterations {
+                if !se.key.matches_parent(&key) || se.max_iterations != req.max_iterations {
                     continue;
                 }
                 if req.actions_so_far.len() >= se.root_obs.len()
@@ -2499,12 +2573,30 @@ pub fn run_search_cached_with_net(
                 }
             }
         }
+        if is_hu_flop && !req.actions_so_far.is_empty() {
+            for (idx, se) in cache.safe_flop_entries.iter().enumerate().rev() {
+                if !se.key.matches_parent(&key) || se.max_iterations != req.max_iterations {
+                    continue;
+                }
+                if req.actions_so_far.len() >= se.root_obs.len()
+                    && req.actions_so_far[..se.root_obs.len()] == se.root_obs[..]
+                {
+                    let se = cache.safe_flop_entries.remove(idx);
+                    let r = se.game.extract_carry_only(
+                        &req.actions_so_far,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    cache.safe_flop_entries.push(se);
+                    return r;
+                }
+            }
+        }
         if let Some(idx) = cache
             .entries
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, e)| e.key == key && e.max_iterations == req.max_iterations)
+            .find(|(_, e)| e.key.matches_parent(&key) && e.max_iterations == req.max_iterations)
             .map(|(i, _)| i)
         {
             let entry = cache.entries.remove(idx);
@@ -2547,7 +2639,7 @@ pub fn run_search_cached_with_net(
 
     if let Some((idx, matched_nid)) = hit_idx_and_node {
         let mut entry = cache.entries.remove(idx);
-        // For HU Turn/River decision nodes on a low-reach (<5%) on-tree opponent branch,
+        // For HU Turn/River or HU Flop decision nodes on a low-reach (<0.1%) on-tree opponent branch,
         // upgrade via Reach-Safe / Maxmargin re-solving using the already-cached base tree.
         if is_hu_tr && req.safe_resolve && !req.actions_so_far.is_empty() {
             let eff = req.stacks_chips[0].min(req.stacks_chips[1]).max(0);
@@ -2586,6 +2678,40 @@ pub fn run_search_cached_with_net(
                 }
             }
         }
+        if is_hu_flop && turn_net.is_some() && req.safe_resolve && !req.actions_so_far.is_empty() {
+            let eff = req.stacks_chips[0].min(req.stacks_chips[1]).max(0);
+            let open_decision =
+                crate::flop_dl::FlopDlGame::replay_obs_state(eff, &req.actions_so_far).is_some();
+            if open_decision {
+                if let CachedTree::FlopDl(ref g) = entry.tree {
+                    let frac = g.last_edge_reach_frac(&req.actions_so_far).unwrap_or(1.0);
+                    if frac < LOW_REACH_SAFE_THRESH {
+                        let net = turn_net.unwrap();
+                        let k = req.actions_so_far.len();
+                        let safe_budget = (req.time_budget_ms as f64 / 1000.0).max(0.5);
+                        if let Some((safe_game, mut safe_res)) =
+                            crate::flop_dl::FlopDlGame::solve_reach_safe_subgame(
+                                g,
+                                req,
+                                net,
+                                k,
+                                safe_budget,
+                            )
+                        {
+                            cache.entries.push(entry);
+                            cache.insert_safe_flop(SafeFlopEntry {
+                                key,
+                                root_obs: req.actions_so_far.clone(),
+                                max_iterations: req.max_iterations,
+                                game: safe_game,
+                            });
+                            safe_res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            return safe_res;
+                        }
+                    }
+                }
+            }
+        }
         let res = match &mut entry.tree {
             CachedTree::Exact(g) => {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2595,6 +2721,18 @@ pub fn run_search_cached_with_net(
             }
             CachedTree::FlopDl(g) => {
                 let net = turn_net.expect("FlopDl cache hit requires TurnValueNet");
+                // If the cached Flop tree timed out before converging (e.g. rainbow 3-bet pot with
+                // `allow_oop_donk=true`), warm-continue DCFR+ directly on its existing regrets so
+                // subsequent actions and Flop->Turn carry ranges converge cleanly below 0.3%!
+                if !g.converged
+                    && !req.carry_only
+                    && req.max_iterations == 0
+                    && g.last_exploit.unwrap_or(99.0) > 0.50
+                {
+                    let warm_secs = (req.time_budget_ms as f64 / 1000.0).min(1.8).max(0.3);
+                    g.continue_solve(req, net, warm_secs);
+                    entry.converged = g.converged;
+                }
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let mut r = g.extract_result(req, net, matched_nid, elapsed_ms, true, None);
                 r.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2700,7 +2838,7 @@ pub fn run_search_cached_with_net(
             // Reuse cached base tree covering `parent_obs` if already solved on this street!
             let mut parent_idx: Option<usize> = None;
             for (idx, entry) in cache.entries.iter().enumerate().rev() {
-                if entry.key != key || entry.max_iterations != req.max_iterations {
+                if !entry.key.matches_parent(&key) || entry.max_iterations != req.max_iterations {
                     continue;
                 }
                 if let CachedTree::Exact(ref g) = entry.tree {
@@ -2830,18 +2968,149 @@ pub fn run_search_cached_with_net(
         }
     }
 
-    // 2b. Cache miss on HU Flop with loaded `TurnValueNet`: exact 1-street unabstracted DCFR+!
+    // 2b. Cache miss on HU Flop with loaded `TurnValueNet`: exact 1-street unabstracted DCFR+
+    //     with Reach-Safe / Maxmargin subgame re-solving for off-tree Villain bets/XRs/3-bets!
     if is_hu_flop {
         if let Some(net) = turn_net {
+            let k = req.actions_so_far.len();
+            let eff = req.stacks_chips[0].min(req.stacks_chips[1]).max(0);
+            let can_safe = req.safe_resolve
+                && !req.carry_only
+                && k > 0
+                && crate::flop_dl::FlopDlGame::replay_obs_state(eff, &req.actions_so_far).is_some();
+
+            if can_safe {
+                let parent_obs = &req.actions_so_far[..k - 1];
+                let on_menu = crate::flop_dl::FlopDlGame::is_last_obs_on_menu(req);
+
+                // Reuse cached base Flop tree covering `parent_obs` (e.g. Hero c-bet -> Villain XR!)
+                let mut parent_idx: Option<usize> = None;
+                for (idx, entry) in cache.entries.iter().enumerate().rev() {
+                    if !entry.key.matches_parent(&key) || entry.max_iterations != req.max_iterations {
+                        continue;
+                    }
+                    if let CachedTree::FlopDl(ref g) = entry.tree {
+                        if g.try_match_path(parent_obs).is_some() {
+                            parent_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(pidx) = parent_idx {
+                    let entry = cache.entries.remove(pidx);
+                    let base_ok = match &entry.tree {
+                        CachedTree::FlopDl(g) => g.last_exploit.unwrap_or(99.0) <= 0.80,
+                        _ => false,
+                    };
+                    if base_ok {
+                        if let CachedTree::FlopDl(ref g_base) = entry.tree {
+                            let safe_budget = (req.time_budget_ms as f64 / 1000.0).max(0.5);
+                            if let Some((safe_game, mut safe_res)) =
+                                crate::flop_dl::FlopDlGame::solve_reach_safe_subgame(
+                                    g_base,
+                                    req,
+                                    net,
+                                    k,
+                                    safe_budget,
+                                )
+                            {
+                                cache.entries.push(entry);
+                                cache.insert_safe_flop(SafeFlopEntry {
+                                    key,
+                                    root_obs: req.actions_so_far.clone(),
+                                    max_iterations: req.max_iterations,
+                                    game: safe_game,
+                                });
+                                safe_res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                return safe_res;
+                            }
+                        }
+                    }
+                    cache.entries.push(entry);
+                } else if !on_menu && req.time_budget_ms >= 2000 {
+                    // On a cold Flop cache miss (no cached parent tree), only split the budget into
+                    // base + Reach-Safe for extreme off-tree shoves (>1.8x starting pot or AllIn)
+                    // where MDF defense is critical; normal off-menu bets/raises (e.g. 33% vs 25%)
+                    // converge much tighter with full budget via in-place `forced_obs` injection.
+                    let last_obs = &req.actions_so_far[k - 1];
+                    let is_extreme_shove = last_obs.kind == ActionKind::AllIn
+                        || (matches!(last_obs.kind, ActionKind::Bet | ActionKind::Raise)
+                            && (last_obs.to_chips as f64)
+                                > (req.starting_pot_chips.max(1) as f64) * 1.8);
+                    if is_extreme_shove {
+                        let mut base_req = req.clone();
+                        base_req.actions_so_far = parent_obs.to_vec();
+                        if req.max_iterations == 0 {
+                            base_req.time_budget_ms = ((req.time_budget_ms as f64 * 0.45).round() as u64)
+                                .clamp(600, 1800)
+                                .min(req.time_budget_ms.max(600));
+                        }
+                        if let Some((g_base, _)) = crate::flop_dl::solve_flop_dl_game(&base_req, net) {
+                            let total_secs = req.time_budget_ms as f64 / 1000.0;
+                            let rem_secs = (total_secs - t0.elapsed().as_secs_f64()).max(0.5);
+                            let safe_out = crate::flop_dl::FlopDlGame::solve_reach_safe_subgame(
+                                &g_base, req, net, k, rem_secs,
+                            );
+                            let base_conv = g_base.converged;
+                            cache.insert(CachedEntry {
+                                key: SearchRootKey::from_req(&base_req),
+                                time_budget_ms: base_req.time_budget_ms,
+                                max_iterations: base_req.max_iterations,
+                                converged: base_conv,
+                                tree: CachedTree::FlopDl(g_base),
+                            });
+                            if let Some((safe_game, mut safe_res)) = safe_out {
+                                cache.insert_safe_flop(SafeFlopEntry {
+                                    key,
+                                    root_obs: req.actions_so_far.clone(),
+                                    max_iterations: req.max_iterations,
+                                    game: safe_game,
+                                });
+                                safe_res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                return safe_res;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_search_cancelled() {
+                return SearchResult::cancelled(t0.elapsed().as_secs_f64() * 1000.0);
+            }
             if let Some((game, res)) = crate::flop_dl::solve_flop_dl_game(req, net) {
+                let safe_upgrade = if can_safe {
+                    let frac = game.last_edge_reach_frac(&req.actions_so_far).unwrap_or(1.0);
+                    if frac < LOW_REACH_SAFE_THRESH {
+                        let total_secs = req.time_budget_ms as f64 / 1000.0;
+                        let rem_secs = (total_secs - t0.elapsed().as_secs_f64()).max(0.45);
+                        crate::flop_dl::FlopDlGame::solve_reach_safe_subgame(
+                            &game, req, net, k, rem_secs,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let converged = game.converged;
                 cache.insert(CachedEntry {
-                    key,
+                    key: key.clone(),
                     time_budget_ms: req.time_budget_ms,
                     max_iterations: req.max_iterations,
                     converged,
                     tree: CachedTree::FlopDl(game),
                 });
+                if let Some((safe_game, mut safe_res)) = safe_upgrade {
+                    cache.insert_safe_flop(SafeFlopEntry {
+                        key,
+                        root_obs: req.actions_so_far.clone(),
+                        max_iterations: req.max_iterations,
+                        game: safe_game,
+                    });
+                    safe_res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return safe_res;
+                }
                 return res;
             }
             if is_search_cancelled() {

@@ -86,21 +86,33 @@ def build_hu_cash_config(stack_bb: float, rake_pct: float = 0.0, rake_cap_bb: fl
     if stack_bb >= 150.0:
         opens = [2.0, 2.25, 2.75, 3.0]
         isos = [3.5, 5.0]
-        oop_3b = [3.33, 4.0, 5.0]
+        # Two well-spaced OOP 3-bet sizes ([2.67, 5.0]x -> 6.0/11.25bb vs 2.25bb; 5.34/10.0bb vs 2.0bb)
+        # eliminate branch starvation while strictly bracketing 6.0-11.25bb (covering both Slumbot's
+        # 6.0/7.5/9.0bb 3-bets and GTO Wizard's 9.0-11.25bb 3-bets via pseudo-harmonic blending).
+        oop_3b = [2.67, 5.0]
+        fourbet_ip = [2.4, 3.5]
+        fivebet_oop = [2.4]
         max_r = 5
         allin_thr = 0.45
     elif stack_bb >= 80.0:
         opens = [2.0, 2.25, 2.5, 3.0]
         isos = [3.5, 4.5]
         oop_3b = [3.5, 4.5]
+        fourbet_ip = [2.5]
+        fivebet_oop = [2.25]
         max_r = 4
         allin_thr = 0.42
     else:
         opens = [2.0, 2.5]
         isos = [3.0, 4.0]
         oop_3b = [3.2, 4.0]
+        fourbet_ip = [2.5]
+        fivebet_oop = [2.25]
         max_r = 4
         allin_thr = 0.40
+    # Use clean cash-only leafnet v2 on unraked deep HU (>=150bb) so high-rake 9-max/straddle
+    # training bias in v3 cannot inflate deep HU 3-bet/4-bet bluffs (e.g. Q3s/55).
+    leaf_net = "v2" if (stack_bb >= 150.0 and rp <= 1e-6) else "v3"
     return {
         "positions": ["BTN", "BB"],
         "stack": float(stack_bb),
@@ -111,8 +123,8 @@ def build_hu_cash_config(stack_bb: float, rake_pct: float = 0.0, rake_cap_bb: fl
         "open_raises_by_seat": [opens, isos],
         "raise_mults": [3.2],
         "raise_mults_oop": oop_3b,
-        "fourbet_mults": [2.5],
-        "fourbet_mults_oop": [2.25],
+        "fourbet_mults": fourbet_ip,
+        "fourbet_mults_oop": fivebet_oop,
         "limper_extra": 0.0,
         "max_raises": max_r,
         "add_allin": True,
@@ -121,7 +133,7 @@ def build_hu_cash_config(stack_bb: float, rake_pct: float = 0.0, rake_cap_bb: fl
         "rake_cap": float(rake_cap_bb),
         "no_flop_no_drop": True,
         "realization": "leafnet",
-        "leaf_net": "v3",
+        "leaf_net": leaf_net,
         "card_removal": True,
     }
 

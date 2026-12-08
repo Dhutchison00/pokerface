@@ -530,6 +530,7 @@ class HU200Bot:
         hero_player: int,
         hero_combo: str,
         time_budget_ms: int,
+        carry_only: bool = False,
     ) -> dict[str, Any]:
         pf_toks = getattr(self, "_last_pf_tokens", None)
         if pf_toks:
@@ -554,6 +555,8 @@ class HU200Bot:
             req["preflop_key"] = "F:" + "/".join(pf_steps)
         if street == "flop":
             req["allow_oop_donk"] = self.allow_srp_donk or _allow_oop_donk(parsed["pre_steps"])
+        if carry_only:
+            req["carry_only"] = True
         return req
 
     def _solve_street(
@@ -565,6 +568,7 @@ class HU200Bot:
         hero_player: int,
         hero_combo: str,
         time_budget_ms: int,
+        carry_only: bool = False,
     ) -> dict[str, Any]:
         """Dispatch HU Flops to exact GTOpen GPU when available (falling back transparently to
         `solver_v2`), and HU Turn/River to `solver_v2`'s exact O(N) vectorized `exact_hu`."""
@@ -585,7 +589,10 @@ class HU200Bot:
             )
             if res is not None:
                 return res
-        req = self._build_v2_req(street, board, parsed, ranges_oop_ip, hero_player, hero_combo, time_budget_ms)
+        req = self._build_v2_req(
+            street, board, parsed, ranges_oop_ip, hero_player, hero_combo, time_budget_ms,
+            carry_only=carry_only,
+        )
         return self._server.search(req)
 
     def _ranges_for_street(
@@ -631,7 +638,8 @@ class HU200Bot:
                     cur_strs = [_combo_string(h0), _combo_string(h1)]
                 budget = self.carry_time_ms if s == "flop" else self.turn_time_ms
                 res = self._solve_street(
-                    s, board_full[: 2 * (3 + si)], parsed, cur_strs, hero_player, hero_combo, budget
+                    s, board_full[: 2 * (3 + si)], parsed, cur_strs, hero_player, hero_combo, budget,
+                    carry_only=True,
                 )
                 extracted = extract_carry(res, [0, 1])
                 if extracted is not None and extracted["hands"][0] and extracted["hands"][1]:

@@ -29,11 +29,12 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::cards::{card_rank, card_suit, combo_cards, preflop_class_169, NUM_COMBOS};
 use crate::config::{StreetMenu, CHIPS_PER_BB};
+use crate::cuda_gpu::{GpuBlockOffsets, GpuNetOffsets, GpuTurnNet};
 use crate::eval::{evaluate7, init_tables};
 use crate::exact_hu::solve_exact_hu_turn_cfvs;
 use crate::rng::Rng;
@@ -874,11 +875,76 @@ pub struct TurnValueNet {
     layout: NetLayout,
     num_eq_bins: usize,
     params: Vec<f32>,
+    gpu: Option<Arc<GpuTurnNet>>,
     pub val_ev_mae_pct: f32,
     pub train_samples: u32,
 }
 
 impl TurnValueNet {
+    fn build_gpu_offsets(layout: &NetLayout) -> GpuNetOffsets {
+        GpuNetOffsets {
+            num_buckets: layout.num_buckets,
+            hidden_dim: layout.hidden_dim,
+            feat_dim: layout.feat_dim,
+            out_dim: layout.out_dim,
+            in_w: layout.in_w,
+            in_b: layout.in_b,
+            in_ln_g: layout.in_ln_g,
+            in_ln_b: layout.in_ln_b,
+            blocks: layout
+                .blocks
+                .iter()
+                .map(|b| GpuBlockOffsets {
+                    ln_g: b.ln_g,
+                    ln_b: b.ln_b,
+                    w1: b.w1,
+                    b1: b.b1,
+                    w2: b.w2,
+                    b2: b.b2,
+                })
+                .collect(),
+            out_ln_g: layout.out_ln_g,
+            out_ln_b: layout.out_ln_b,
+            out_w: layout.out_w,
+            out_b: layout.out_b,
+        }
+    }
+
+    /// Upload current parameters to NVIDIA GPU if CUDA is available (`false` if CPU-only).
+    pub fn enable_gpu(&mut self) -> bool {
+        if self.gpu.is_some() {
+            return true;
+        }
+        let off = Self::build_gpu_offsets(&self.layout);
+        if let Some(g) = GpuTurnNet::try_new(off, &self.params) {
+            self.gpu = Some(Arc::new(g));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn has_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Zero-residual `TurnValueNet` (exact zero-sum 48-river checkdown `dv == 0`, used in unit tests).
+    pub fn new_zero(num_eq_bins: usize, hidden_dim: usize, num_blocks: usize) -> Self {
+        assert!(num_eq_bins >= 2, "need >= 2 equity bins");
+        let num_buckets = num_eq_bins * NUM_HAND_CLASSES;
+        let layout = NetLayout::new(num_buckets, hidden_dim, num_blocks);
+        let params = vec![0.0f32; layout.total_params];
+        Self {
+            layout,
+            num_eq_bins,
+            params,
+            gpu: None,
+            val_ev_mae_pct: 0.0,
+            train_samples: 0,
+        }
+    }
+
     pub fn new_random(
         num_eq_bins: usize,
         hidden_dim: usize,
@@ -940,6 +1006,7 @@ impl TurnValueNet {
             layout,
             num_eq_bins,
             params,
+            gpu: None,
             val_ev_mae_pct: 99.0,
             train_samples: 0,
         }
@@ -975,9 +1042,50 @@ impl TurnValueNet {
         self.layout.total_params
     }
 
+    /// Execute batched inference on resident NVIDIA GPU if enabled. Returns `false` if unavailable.
+    pub fn forward_batch_gpu(
+        &self,
+        x: &[f32],
+        batch: usize,
+        out_dv: &mut [f32],
+        out_rake: &mut [f32],
+    ) -> bool {
+        if batch == 0 {
+            return true;
+        }
+        if let Some(gpu) = &self.gpu {
+            let l = &self.layout;
+            debug_assert_eq!(x.len(), batch * l.feat_dim);
+            debug_assert_eq!(out_dv.len(), batch * 2 * l.num_buckets);
+            debug_assert_eq!(out_rake.len(), batch);
+            return gpu.forward_batch(x, batch, out_dv, out_rake);
+        }
+        false
+    }
+
     /// Batched forward inference producing exact zero-sum/rake-projected residuals
     /// `out_dv[batch * 2 * B]` and `out_rake[batch]`. Thread-safe (`&self`).
+    /// Automatically dispatches to GPU when enabled and `batch >= 16`.
     pub fn forward_batch_with_ws(
+        &self,
+        x: &[f32],
+        batch: usize,
+        out_dv: &mut [f32],
+        out_rake: &mut [f32],
+        ws: &mut TurnNetWorkspace,
+    ) {
+        if batch == 0 {
+            return;
+        }
+        if batch >= 16 && self.forward_batch_gpu(x, batch, out_dv, out_rake) {
+            return;
+        }
+        self.forward_batch_cpu(x, batch, out_dv, out_rake, ws);
+    }
+
+    /// Pure-CPU AVX2+FMA batched forward inference (used for small batches, CPU-only fallback,
+    /// and GPU parity testing).
+    pub fn forward_batch_cpu(
         &self,
         x: &[f32],
         batch: usize,
@@ -1415,13 +1523,16 @@ impl TurnValueNet {
         for (i, ch) in buf.chunks_exact(4).enumerate() {
             params[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
         }
-        Ok(Self {
+        let mut net = Self {
             layout,
             num_eq_bins,
             params,
+            gpu: None,
             val_ev_mae_pct,
             train_samples,
-        })
+        };
+        let _ = net.enable_gpu();
+        Ok(net)
     }
 }
 
@@ -1748,9 +1859,9 @@ fn sample_preflop_scenario(rng: &mut Rng) -> ([f32; 169], [f32; 169], f64, f64, 
         18.0 + (rng.next_f64() * 20.0)
     };
 
-    // Choose preflop pot archetype.
+    // Choose preflop pot archetype (enriched on 3-bet & 4-bet pots where deep XR leaves dominate EV).
     let u_pot = rng.next_f32();
-    if u_pot < 0.44 {
+    if u_pot < 0.36 {
         // HU / 6-max SRP: IP opens wide, OOP defends condensed (3-betting top ~14%).
         let pot = 4.5 + rng.next_f64() * 2.5;
         let ip_lo = 0.24 + rng.next_f32() * 0.20;
@@ -1759,7 +1870,7 @@ fn sample_preflop_scenario(rng: &mut Rng) -> ([f32; 169], [f32; 169], f64, f64, 
         let oop_hi = 0.80 + rng.next_f32() * 0.08;
         let oop = make_range(rng, oop_lo, oop_hi, 0.20);
         (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
-    } else if u_pot < 0.72 {
+    } else if u_pot < 0.70 {
         // 3-bet pot: OOP 3-bets polarized (top + suited wheel/broadway bluffs), IP calls condensed.
         let pot = (16.0 + rng.next_f64() * 10.0).min(total_stack_bb * 0.75);
         let oop_lo = 0.64 + rng.next_f32() * 0.08;
@@ -1776,7 +1887,7 @@ fn sample_preflop_scenario(rng: &mut Rng) -> ([f32; 169], [f32; 169], f64, f64, 
         let ip_hi = 0.86 + rng.next_f32() * 0.07;
         let ip = make_range(rng, ip_lo, ip_hi, 0.30);
         (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
-    } else if u_pot < 0.84 {
+    } else if u_pot < 0.86 {
         // 4-bet pot: narrow, polarized/top-heavy ranges, low-to-medium SPR.
         let pot = (38.0 + rng.next_f64() * 18.0).min(total_stack_bb * 0.85);
         let oop_lo = 0.74 + rng.next_f32() * 0.07;
@@ -2426,16 +2537,26 @@ pub fn generate_rebel_turn_dataset(
 
     let nt = num_threads.max(1);
     let done = AtomicUsize::new(0);
+    let xr_done = AtomicUsize::new(0);
     let flops_done = AtomicUsize::new(0);
     let collected: Mutex<Vec<TurnSample>> = Mutex::new(Vec::with_capacity(num_samples));
     let t0 = Instant::now();
 
+    // Compact L3-friendly Flop menus matching production HU Flop geometry (`33/75/125` + `45%` XR
+    // = 7-11 Turn leaves) plus 15% 3-bet-enabled Flops (`33/75` + `60%` raise/3-bet = 11 leaves).
     let flop_menu = StreetMenu {
-        bet_pcts: vec![25.0, 67.0, 125.0],
-        raise_pcts: vec![60.0],
+        bet_pcts: vec![33.0, 75.0, 125.0],
+        raise_pcts: vec![45.0],
         bet_allin: false,
         raise_allin: true,
         max_raises: 2,
+    };
+    let flop_menu_3b = StreetMenu {
+        bet_pcts: vec![33.0, 75.0],
+        raise_pcts: vec![55.0],
+        bet_allin: false,
+        raise_allin: true,
+        max_raises: 3,
     };
     let turn_menu_deep = StreetMenu {
         bet_pcts: vec![50.0, 125.0],
@@ -2455,9 +2576,11 @@ pub fn generate_rebel_turn_dataset(
     std::thread::scope(|s| {
         for tid in 0..nt {
             let done = &done;
+            let xr_done = &xr_done;
             let flops_done = &flops_done;
             let collected = &collected;
             let flop_menu = &flop_menu;
+            let flop_menu_3b = &flop_menu_3b;
             let turn_menu_deep = &turn_menu_deep;
             let turn_menu_shallow = &turn_menu_shallow;
             s.spawn(move || {
@@ -2501,13 +2624,19 @@ pub fn generate_rebel_turn_dataset(
                     let eff_chips0 = (flop_eff * CHIPS_PER_BB as f64).round().max(100.0) as i32;
                     let rake_cap_chips = (rake_cap_bb * CHIPS_PER_BB as f64).round().max(0.0) as i32;
 
+                    // 15% of flops unlock Flop 3-bet depth (`x-b-r-3b-c`) so polarized 3-bet leaves get trained!
+                    let fmenu = if rng.next_f32() < 0.15 {
+                        flop_menu_3b.clone()
+                    } else {
+                        flop_menu.clone()
+                    };
                     let flop_req = SearchRequest {
                         board: b3.to_vec(),
                         starting_pot_chips: pot_chips0,
                         stacks_chips: vec![eff_chips0, eff_chips0],
                         ranges: vec![flop_r0.clone(), flop_r1.clone()],
                         preflop_key: None,
-                        menu: flop_menu.clone(),
+                        menu: fmenu,
                         actions_so_far: Vec::new(),
                         rake_pct,
                         rake_cap_chips,
@@ -2529,9 +2658,9 @@ pub fn generate_rebel_turn_dataset(
                     // per ReBeL so `TurnValueNet` is accurate throughout Flop DCFR+ search!
                     let is_mid = rng.next_f32() < 0.20;
                     let fl_iters = if is_mid {
-                        16 + (rng.gen_range_usize(20) as u64)
+                        14 + (rng.gen_range_usize(16) as u64)
                     } else {
-                        48 + (rng.gen_range_usize(32) as u64)
+                        36 + (rng.gen_range_usize(24) as u64)
                     };
                     let use_avg = !is_mid || rng.next_f32() < 0.5;
                     let mut leaves = crate::flop_dl::extract_rebel_turn_leaves(
@@ -2542,21 +2671,28 @@ pub fn generate_rebel_turn_dataset(
                         continue;
                     }
 
-                    // Shuffle leaves, then pick up to 3 diverse leaves prioritizing polarized/aggressive lines!
+                    // Shuffle leaves, then pick up to 4 diverse leaves HEAVILY prioritizing Flop
+                    // check-raise / raise / 3-bet leaves (`was_raised`: up to 3 per flop -> ~55% XR share)!
                     for i in (1..leaves.len()).rev() {
                         let j = rng.gen_range_usize(i + 1);
                         leaves.swap(i, j);
                     }
-                    let mut chosen_idx = Vec::with_capacity(3);
-                    // Up to 2 aggressive/polarized leaves (`x-b67-c`, `x-b125-c`, `x-b-r-c`, `b-r-c`).
+                    let mut chosen_idx = Vec::with_capacity(4);
+                    // Priority 1: up to 3 Flop check-raise / raise / 3-bet leaves (`x-b-r-c`, `x-b-r-3b-c`, `b-r-c`).
                     for (i, lf) in leaves.iter().enumerate() {
-                        if lf.is_aggressive && chosen_idx.len() < 2 {
+                        if lf.was_raised && chosen_idx.len() < 3 {
                             chosen_idx.push(i);
                         }
                     }
-                    // Plus non-aggressive / remaining leaves up to 3 total.
+                    // Priority 2: fill remaining aggressive leaves (`x-b75-c`, `x-b125-c`) up to 3 total.
+                    for (i, lf) in leaves.iter().enumerate() {
+                        if lf.is_aggressive && chosen_idx.len() < 3 && !chosen_idx.contains(&i) {
+                            chosen_idx.push(i);
+                        }
+                    }
+                    // Priority 3: 1 additional diverse leaf (`x-x`, `x-b33-c`, etc.) up to 4 total.
                     for (i, _) in leaves.iter().enumerate() {
-                        if chosen_idx.len() >= 3 {
+                        if chosen_idx.len() >= 4 {
                             break;
                         }
                         if !chosen_idx.contains(&i) {
@@ -2739,6 +2875,9 @@ pub fn generate_rebel_turn_dataset(
                             x,
                             tgt,
                         });
+                        if lf.was_raised {
+                            xr_done.fetch_add(1, Ordering::Relaxed);
+                        }
                         let prev = done.fetch_add(1, Ordering::Relaxed) + 1;
                         if local_buf.len() >= 12 || prev >= num_samples {
                             let mut g = collected.lock().unwrap();
@@ -2749,11 +2888,13 @@ pub fn generate_rebel_turn_dataset(
                             let rate = prev as f64 / dt.max(1e-6);
                             let eta = (num_samples.saturating_sub(prev)) as f64 / rate.max(1e-6);
                             let fl = flops_done.load(Ordering::Relaxed);
+                            let xr_pct = 100.0 * (xr_done.load(Ordering::Relaxed) as f64) / (prev.max(1) as f64);
                             eprintln!(
-                                "[gen-rebel-turn-data] {}/{} ({} flops, {:.1} samples/s, elapsed {:.1}s, ETA {:.1}s, last spr={:.1} expl={:.3}% wb_mae={:.2}%)",
+                                "[gen-rebel-turn-data] {}/{} ({} flops, xr={:.1}%, {:.1} samples/s, elapsed {:.1}s, ETA {:.1}s, last spr={:.1} expl={:.3}% wb_mae={:.2}%)",
                                 prev.min(num_samples),
                                 num_samples,
                                 fl,
+                                xr_pct,
                                 rate,
                                 dt,
                                 eta,
@@ -3317,5 +3458,61 @@ mod tests {
         assert_eq!(loaded.train_samples, 420);
         assert!((loaded.val_ev_mae_pct - 1.23).abs() < 1e-5);
         assert_eq!(loaded.params, net.params);
+    }
+
+    #[test]
+    fn test_gpu_turn_net_matches_cpu_avx2() {
+        if !crate::cuda_gpu::cuda_available() {
+            return;
+        }
+        let mut net = TurnValueNet::new_random(20, 384, 3, 20261207);
+        assert!(net.enable_gpu(), "expected CUDA TurnValueNet init to succeed");
+        let b = net.num_buckets();
+        let d_in = net.feat_dim();
+        let mut rng = Rng::seed_from_u64(9991);
+        for &batch in &[1usize, 7, 37, 131, 420] {
+            let mut x = vec![0.0f32; batch * d_in];
+            for m in 0..batch {
+                let row = &mut x[m * d_in..(m + 1) * d_in];
+                let mut s0 = 0.0f32;
+                let mut s1 = 0.0f32;
+                for bi in 0..b {
+                    row[bi] = rng.next_f32() + 0.01;
+                    row[3 * b + bi] = rng.next_f32() + 0.01;
+                    s0 += row[bi];
+                    s1 += row[3 * b + bi];
+                }
+                for bi in 0..b {
+                    row[bi] /= s0;
+                    row[b + bi] = row[bi].sqrt();
+                    row[2 * b + bi] = rng.next_f32() - 0.5;
+                    row[3 * b + bi] /= s1;
+                    row[4 * b + bi] = row[3 * b + bi].sqrt();
+                    row[5 * b + bi] = rng.next_f32() - 0.5;
+                }
+                row[6 * b + 2] = if m % 5 == 0 { 0.0 } else { 0.85 }; // spr_scale
+                row[6 * b + 7] = if m % 3 == 0 { 0.05 } else { 0.0 }; // max_extra_rake
+            }
+            let mut dv_cpu = vec![0.0f32; batch * 2 * b];
+            let mut rk_cpu = vec![0.0f32; batch];
+            let mut dv_gpu = vec![0.0f32; batch * 2 * b];
+            let mut rk_gpu = vec![0.0f32; batch];
+            let mut ws = TurnNetWorkspace::new();
+            net.forward_batch_cpu(&x, batch, &mut dv_cpu, &mut rk_cpu, &mut ws);
+            assert!(net.forward_batch_gpu(&x, batch, &mut dv_gpu, &mut rk_gpu));
+            let mut max_dv = 0.0f32;
+            for i in 0..dv_cpu.len() {
+                max_dv = max_dv.max((dv_cpu[i] - dv_gpu[i]).abs());
+            }
+            let mut max_rk = 0.0f32;
+            for i in 0..batch {
+                max_rk = max_rk.max((rk_cpu[i] - rk_gpu[i]).abs());
+            }
+            assert!(
+                max_dv < 5e-4 && max_rk < 5e-5,
+                "GPU vs CPU mismatch at batch={}: max_dv={} max_rk={}",
+                batch, max_dv, max_rk
+            );
+        }
     }
 }

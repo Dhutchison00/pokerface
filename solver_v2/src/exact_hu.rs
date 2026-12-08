@@ -652,6 +652,7 @@ impl ExactHuGame {
         menu: &StreetMenu,
         allin_frac: f64,
         forced_obs: Option<&ObservedAction>,
+        is_rooted_safe: bool,
     ) -> Vec<Action> {
         let p = st.to_act as usize;
         let rem = (eff - st.inv[p]).max(0);
@@ -718,12 +719,24 @@ impl ExactHuGame {
                         prev = target;
                     }
                 }
-                // Node-level SPR gate: allow all-in raises only when additional jam <= 3.5x pot-after-call
+                // Node-level SPR gate: allow all-in raises when additional jam <= 3.5x pot-after-call
                 // (or when `raise_pcts` is empty and caller requested all-in-only raises).
+                // Inside Reach-Safe rooted subgames on ultra-deep River 3-bets (`street == 3 &&
+                // num_raises >= 2`) with explicit non-allin raises (60%/125%), also suppress absurd
+                // >10x starting-pot jams when local raise SPR still exceeds 2.2x (fixes Slumbot
+                // id=91 13.8x-pot jam while leaving root River trees untouched).
+                let add_jam = (rem - facing).max(0) as f64;
+                let river_3b_overshove = is_rooted_safe
+                    && st.street == 3
+                    && st.num_raises >= 2
+                    && !menu.raise_pcts.is_empty()
+                    && add_jam > (base.max(1) as f64) * 2.2
+                    && add_jam > (starting_pot.max(1) as f64) * 10.0;
                 if menu.raise_allin
                     && !added_allin
+                    && !river_3b_overshove
                     && (menu.raise_pcts.is_empty()
-                        || ((rem - facing).max(0) as f64) <= (base.max(1) as f64) * 3.5)
+                        || add_jam <= (base.max(1) as f64) * 3.5)
                 {
                     out.push(Action { kind: ActionKind::AllIn, amount: max_to, pot_pct: 0.0 });
                 }
@@ -857,6 +870,7 @@ impl ExactHuGame {
                     self.menu,
                     self.allin_frac,
                     None,
+                    false,
                 );
                 let na = acts.len() as u8;
                 self.max_depth = self.max_depth.max(depth + 1);
@@ -1079,6 +1093,7 @@ impl ExactHuGame {
                     &self.req.menu,
                     self.req.allin_frac,
                     forced,
+                    false,
                 );
                 let na = acts.len() as u8;
                 let nid = self.nodes.len() as u32;
@@ -1364,6 +1379,7 @@ impl ExactHuGame {
             &req.menu,
             req.allin_frac,
             None,
+            false,
         );
         let last = &req.actions_so_far[k - 1];
         match last.kind {
@@ -1426,6 +1442,7 @@ impl ExactHuGame {
                     self.menu,
                     self.allin_frac,
                     None,
+                    true,
                 );
                 let na = acts.len() as u8;
                 let nid = self.nodes.len() as u32;
@@ -2793,8 +2810,9 @@ impl ExactHuGame {
         } else if game.is_turn && !game.chances.is_empty() {
             600
         } else {
-            // River or Turn all-in (0 chance nodes!): ultra-fast <30ms for 400 iters
-            800
+            // River or Turn all-in (0 chance nodes!): allow up to 2400 iters (still capped by
+            // `budget_secs * 0.94`) so deep-SPR River 3-bet Reach-Safe subgames converge cleanly.
+            2400
         };
         let target_pct = req.target_exploit_pct.unwrap_or(TARGET_EXPLOIT_PCT).max(1e-4);
         let check_every: u64 = if game.is_turn && !game.chances.is_empty() { 30 } else { 25 };
@@ -3243,27 +3261,44 @@ impl ExactHuGame {
                     (0..na).map(|a| strat[li * na + a] as f64).collect()
                 };
 
-                // 2) Prune strictly dominated EV-losing actions at converged street-root nodes
-                //    (NEVER run post-hoc EV pruning on Reach-Safe / Maxmargin nodes, whose
-                //    `avg_strat` is already Nash-verified against the gadget — pruning marginal
-                //    bluff-catchers there would break MDF defense against off-tree overbets!).
-                if !self.is_safe_resolved && has_evs && well_converged && na > 1 {
+                // 2) Prune strictly dominated EV-losing actions:
+                //    - At converged street-root nodes: prune any action worse than `best_ev` by `ev_tol`.
+                //    - At Reach-Safe / Maxmargin nodes: NEVER prune `Fold` or `Call` (which preserves
+                //      MDF bluff-catcher defense against off-tree overbets!), but DO prune grossly
+                //      dominated aggressive `Raise`/`AllIn` actions (e.g. unconverged 12x-pot bluffs
+                //      losing >12% pot and >2bb vs calling/folding).
+                if has_evs && na > 1 {
                     let best_ev = evs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let ev_tol = if rel_reach < 0.05 {
-                        (0.02 * node_pot_bb).max(0.25)
-                    } else {
-                        (0.08 * node_pot_bb).max(1.0)
-                    };
                     let mut keep_sum = 0.0f64;
                     let mut pruned = false;
-                    for a in 0..na {
-                        if best_ev - evs[a] > ev_tol {
-                            if probs[a] > 0.0 {
-                                probs[a] = 0.0;
-                                pruned = true;
-                            }
+                    if !self.is_safe_resolved && well_converged {
+                        let ev_tol = if rel_reach < 0.05 {
+                            (0.02 * node_pot_bb).max(0.25)
                         } else {
-                            keep_sum += probs[a];
+                            (0.08 * node_pot_bb).max(1.0)
+                        };
+                        for a in 0..na {
+                            if best_ev - evs[a] > ev_tol {
+                                if probs[a] > 0.0 {
+                                    probs[a] = 0.0;
+                                    pruned = true;
+                                }
+                            } else {
+                                keep_sum += probs[a];
+                            }
+                        }
+                    } else if self.is_safe_resolved {
+                        let agg_tol = (0.12 * node_pot_bb).max(2.0);
+                        for a in 0..na {
+                            let is_agg = matches!(actions[a].kind, ActionKind::Raise | ActionKind::AllIn);
+                            if is_agg && best_ev - evs[a] > agg_tol {
+                                if probs[a] > 0.0 {
+                                    probs[a] = 0.0;
+                                    pruned = true;
+                                }
+                            } else {
+                                keep_sum += probs[a];
+                            }
                         }
                     }
                     if pruned {
@@ -3915,5 +3950,55 @@ mod tests {
             mdf_t,
             call_freq_t
         );
+    }
+
+    #[test]
+    fn test_deep_river_3bet_no_dominated_overshove() {
+        // Reproduces Slumbot id=91: deep HU River (pot=14bb, stacks=193bb) on Qh7d5c4dJh
+        // after Hero bets 10.5bb and Opponent min-raises to 23bb.
+        // Local remaining stack after call is 170bb vs 60bb pot-after-call (2.83x > 2.2x):
+        // River 3-bet menu must offer non-allin 3-bets (60%/125%) without an absurd 193bb
+        // 13.8x-starting-pot jam, and one-pair Qd9h must not play a dominated 3-bet.
+        let r = "AA,KK,QQ,JJ,77,55,44,AQo,KQo,QJo,QTo,Q9o,J7s,75s,Q7s,T9s,98s,86s,AJo,KJo,72o,83o";
+        let j = Json::parse(&format!(
+            r#"{{
+                "board": "Qh7d5c4dJh",
+                "starting_pot_bb": 14.0,
+                "stacks_bb": [193.0, 193.0],
+                "ranges": ["{r}", "{r}"],
+                "actions": [{{"kind": "bet", "to_bb": 10.5}}, {{"kind": "raise", "to_bb": 23.0}}],
+                "hero_player": 0,
+                "hero_combo": "Qd9h",
+                "safe_resolve": true,
+                "time_budget_ms": 1500,
+                "num_threads": 4
+            }}"#,
+            r = r
+        ))
+        .unwrap();
+        let req = SearchRequest::from_json(&j).unwrap();
+        let res = crate::search::run_search(&req, None);
+        assert!(
+            res.actions.iter().any(|a| a.kind == ActionKind::Raise),
+            "deep River 3-bet should offer non-allin Raise sizings; got {:?}",
+            res.actions
+        );
+        assert!(
+            !res.actions.iter().any(|a| a.kind == ActionKind::AllIn),
+            "deep River 3-bet at local SPR 2.83x (>2.2x) should suppress 193bb over-shove; got {:?}",
+            res.actions
+        );
+        let hf = res.hero_freqs.as_ref().expect("hero_freqs");
+        let he = res.hero_evs_bb.as_ref().expect("hero_evs_bb");
+        let best_ev = he.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for (i, a) in res.actions.iter().enumerate() {
+            if matches!(a.kind, ActionKind::Raise | ActionKind::AllIn) && best_ev - he[i] > 2.0 {
+                assert!(
+                    hf[i] < 1e-6,
+                    "dominated River 3-bet {:?} (EV {:.2} vs best {:.2}) must have 0 freq, got {:.4}",
+                    a, he[i], best_ev, hf[i]
+                );
+            }
+        }
     }
 }
