@@ -248,6 +248,8 @@ struct BuildState {
     turn_checked_through: bool,
     street_aggressor: u8,
     preflop_raises: u8,
+    limp_count: u8,
+    flop_players: u8,
 }
 
 impl GameTree {
@@ -319,6 +321,8 @@ impl GameTree {
             turn_checked_through: true,
             street_aggressor: u8::MAX,
             preflop_raises: 0,
+            limp_count: 0,
+            flop_players: 0,
         };
 
         let root_id = b.build_node(init);
@@ -629,8 +633,11 @@ impl TreeBuilder {
                     LimpMode::None => false,
                     LimpMode::SbOnly => p == self.sb_seat && !has_limper,
                     LimpMode::All => {
-                        committed_active + 1 < self.cfg.max_postflop_players
-                            || self.cfg.overflow_mode == OverflowMode::Showdown
+                        let overlimp_ok = self.cfg.max_overlimps == 0
+                            || committed_active < self.cfg.max_overlimps as usize;
+                        overlimp_ok
+                            && (committed_active + 1 < self.cfg.max_postflop_players
+                                || self.cfg.overflow_mode == OverflowMode::Showdown)
                     }
                 }
             } else if st.num_raises == 1 {
@@ -656,7 +663,25 @@ impl TreeBuilder {
 
         // Raise / Open / 3-bet / 4-bet / All-In logic
         let any_other_has_chips = (st.active_mask & !st.allin_mask & !(1u8 << p)) != 0;
-        if max_to > st.high_bet && any_other_has_chips && st.num_raises < self.cfg.max_preflop_raises {
+        let eff_max_raises = if st.limp_count > 0 && self.cfg.max_limp_iso_raises > 0 {
+            if st.limp_count >= 2 {
+                // Multiple limpers: allow 1 iso-raise (plus multiway calls up to max_postflop_players),
+                // pruning ultra-rare multi-limp -> iso -> 3-bet chains that bloat 6m/8m trees by 10x.
+                1u8.min(self.cfg.max_preflop_raises)
+            } else {
+                // Single limper: allow limp -> iso -> limp-3bet (or BB 3-bet) up to max_limp_iso_raises,
+                // while disallowing cold 3-bets from uninvolved seats behind an iso-raise.
+                let already_in_or_bb = ((st.acted_mask >> p) & 1 != 0) || p == self.bb_seat;
+                if st.num_raises >= 1 && !already_in_or_bb {
+                    1u8
+                } else {
+                    self.cfg.max_preflop_raises.min(self.cfg.max_limp_iso_raises)
+                }
+            }
+        } else {
+            self.cfg.max_preflop_raises
+        };
+        if max_to > st.high_bet && any_other_has_chips && st.num_raises < eff_max_raises {
             let mut added_allin = false;
             let mut raise_targets: Vec<i32> = Vec::with_capacity(4);
             if is_unopened {
@@ -747,7 +772,12 @@ impl TreeBuilder {
         let facing = st.high_bet - st.street_bet[p];
         let live_n = st.active_mask.count_ones() as usize;
         let si = (st.street - 1) as usize;
-        let menu: &StreetMenu = if live_n <= 2 {
+        let menu: &StreetMenu = if st.flop_players >= 4 || live_n >= 4 {
+            self.cfg
+                .mw45_postflop
+                .as_ref()
+                .map_or(&self.cfg.mw_postflop[si], |m| &m[si])
+        } else if live_n <= 2 {
             &self.cfg.hu_postflop[si]
         } else {
             &self.cfg.mw_postflop[si]
@@ -837,6 +867,9 @@ impl TreeBuilder {
                     next.allin_mask |= 1u8 << p;
                 }
                 if st.street == 0 {
+                    if st.num_raises == 0 {
+                        next.limp_count = next.limp_count.saturating_add(1);
+                    }
                     next.preflop_line.push((st.to_act, "c".to_string()));
                 }
             }
@@ -997,9 +1030,10 @@ impl TreeBuilder {
             return id;
         }
 
-        // Preflop -> Flop cap check (Scope #2: 3-way postflop cap; overflow resolves at showdown).
+        // Preflop -> Flop cap check (overflow resolves at showdown).
         if st.street == 0 {
             st.preflop_raises = st.num_raises;
+            st.flop_players = live_n as u8;
             let cap = if st.preflop_raises >= 2 {
                 self.cfg.max_postflop_3bet_players
             } else {

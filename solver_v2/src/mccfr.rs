@@ -10,7 +10,209 @@ use crate::cards::preflop_class_169;
 use crate::config::CHIPS_PER_BB;
 use crate::eval::{evaluate7, init_tables, settle_showdown};
 use crate::rng::Rng;
-use crate::tree::NodeKind;
+use crate::tree::{Action, ActionKind, NodeKind};
+use crate::turn_net::preflop_class_strength;
+
+/// Behavioral opponent population prior for Restricted Nash Response (`--profile exploit`) training.
+///
+/// When `profile != Gto` and `opp_mix > 0`, non-traversing seats sample from
+/// `(1 - opp_mix) * sigma_nash + opp_mix * q_profile`, so the traversing Hero converges via exact
+/// Linear DCFR to a regularized best-response that crushes capped limpers, loose callers, and
+/// under-bluffing rivers while staying robust against tough regulars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpponentProfile {
+    /// Pure Nash self-play (default).
+    Gto,
+    /// Loose-passive soft pool (20-30% capped open/over-limps, wider cold-calls, sticky F/T, under-bluffed river).
+    SoftPool,
+    /// Heavy recreational / calling-station pool (stronger limping, station calls, minimal river bluffing).
+    LimpStation,
+}
+
+impl OpponentProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OpponentProfile::Gto => "gto",
+            OpponentProfile::SoftPool => "soft_pool",
+            OpponentProfile::LimpStation => "limp_station",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "gto" | "nash" | "none" => Ok(OpponentProfile::Gto),
+            "soft_pool" | "soft" | "exploit" => Ok(OpponentProfile::SoftPool),
+            "limp_station" | "station" | "fish" => Ok(OpponentProfile::LimpStation),
+            _ => Err(format!(
+                "unknown opp_profile '{}' (expected: gto, soft_pool, limp_station)",
+                s
+            )),
+        }
+    }
+}
+
+/// Precomputed 169-class preflop strength scores `[0, 1]` shared across threads.
+pub fn preflop_strength_table() -> [f32; 169] {
+    let mut t = [0.0f32; 169];
+    for c in 0..169 {
+        t[c] = preflop_class_strength(c);
+    }
+    t
+}
+
+/// Apply the soft-pool / calling-station behavioral distortion to an opponent's strategy `strat[..na]`.
+/// Writes normalized probabilities into `out[..na]`.
+#[inline]
+pub fn distort_opponent_strat(
+    profile: OpponentProfile,
+    street: u8,
+    to_call: i32,
+    bucket: usize,
+    street_buckets: usize,
+    acts: &[Action],
+    strat: &[f32],
+    preflop_str: &[f32; 169],
+    out: &mut [f32; 16],
+) {
+    let na = acts.len();
+    for a in 0..na {
+        out[a] = strat[a];
+    }
+    if profile == OpponentProfile::Gto || na <= 1 {
+        return;
+    }
+    let heavy = profile == OpponentProfile::LimpStation;
+
+    let mut fold_i: Option<usize> = None;
+    let mut check_i: Option<usize> = None;
+    let mut call_i: Option<usize> = None;
+    for (i, a) in acts.iter().enumerate() {
+        match a.kind {
+            ActionKind::Fold => fold_i = Some(i),
+            ActionKind::Check => check_i = Some(i),
+            ActionKind::Call => call_i = Some(i),
+            _ => {}
+        }
+    }
+
+    if street == 0 {
+        let s = preflop_str[bucket.min(168)];
+        // Preflop Call with amount <= 1 BB is strictly an open-limp, over-limp, or SB complete.
+        let is_limp = call_i.map_or(false, |ci| acts[ci].amount <= CHIPS_PER_BB);
+        if is_limp {
+            let ci = call_i.unwrap();
+            // Capped speculative range (22-77, suited connectors/gappers, weak Ax/Kx/broadways; never AA-JJ/AK).
+            if (0.28..=0.74).contains(&s) {
+                let core = if (0.36..=0.70).contains(&s) {
+                    if heavy { 0.65f32 } else { 0.45f32 }
+                } else {
+                    if heavy { 0.30f32 } else { 0.20f32 }
+                };
+                for a in 0..na {
+                    out[a] *= 1.0 - core;
+                }
+                out[ci] += core;
+            }
+        } else if let Some(ci) = call_i {
+            // Facing a preflop open/iso (<= 6 BB): wide dominated/speculative cold-calls & fewer 3-bets.
+            if acts[ci].amount <= 6 * CHIPS_PER_BB && (0.34..=0.82).contains(&s) {
+                let call_mult = if heavy { 3.0f32 } else { 2.2f32 };
+                let call_floor = if s >= 0.44 {
+                    if heavy { 0.32f32 } else { 0.22f32 }
+                } else {
+                    0.0
+                };
+                out[ci] = out[ci] * call_mult + call_floor;
+                if let Some(fi) = fold_i {
+                    out[fi] *= if heavy { 0.45 } else { 0.65 };
+                }
+                if s < 0.78 {
+                    for (i, a) in acts.iter().enumerate() {
+                        if matches!(a.kind, ActionKind::Raise | ActionKind::AllIn) {
+                            out[i] *= if heavy { 0.50 } else { 0.65 };
+                        }
+                    }
+                }
+            }
+        }
+    } else if street == 1 || street == 2 {
+        // CardAbstraction centroids are sorted ascending by equity -> norm_b in [0, 1] is strength percentile.
+        let norm_b = (bucket as f32 + 0.5) / (street_buckets.max(1) as f32);
+        if to_call > 0 {
+            // Flop/Turn calling-station tilt on made pairs & draws (`norm_b >= 0.25`).
+            if norm_b >= 0.25 {
+                if let Some(fi) = fold_i {
+                    out[fi] *= if heavy { 0.45 } else { 0.65 };
+                }
+                if let Some(ci) = call_i {
+                    let boost = if heavy { 1.80 } else { 1.45 };
+                    let floor = if norm_b >= 0.35 {
+                        if heavy { 0.20 } else { 0.12 }
+                    } else {
+                        0.0
+                    };
+                    out[ci] = out[ci] * boost + floor;
+                }
+            }
+        } else if norm_b < 0.22 {
+            // Mildly under-bluff bottom air on Flop/Turn when checked to.
+            if let Some(ki) = check_i {
+                let mut shifted = 0.0f32;
+                for (i, a) in acts.iter().enumerate() {
+                    if matches!(a.kind, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
+                        let cut = out[i] * if heavy { 0.45 } else { 0.30 };
+                        out[i] -= cut;
+                        shifted += cut;
+                    }
+                }
+                out[ki] += shifted;
+            }
+        }
+    } else {
+        // River: severe under-bluffing of bottom air + sticky bluff-catching calls.
+        let norm_b = (bucket as f32 + 0.5) / (street_buckets.max(1) as f32);
+        if norm_b < 0.32 {
+            let sink = if to_call == 0 { check_i } else { fold_i };
+            if let Some(si) = sink {
+                let keep = if heavy { 0.20 } else { 0.35 };
+                let mut shifted = 0.0f32;
+                for (i, a) in acts.iter().enumerate() {
+                    if matches!(a.kind, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
+                        let new_v = out[i] * keep;
+                        shifted += out[i] - new_v;
+                        out[i] = new_v;
+                    }
+                }
+                out[si] += shifted;
+            }
+        } else if to_call > 0 && (0.38..=0.78).contains(&norm_b) {
+            if let Some(fi) = fold_i {
+                out[fi] *= if heavy { 0.50 } else { 0.70 };
+            }
+            if let Some(ci) = call_i {
+                out[ci] *= if heavy { 1.65 } else { 1.35 };
+            }
+        }
+    }
+
+    let mut sum = 0.0f32;
+    for a in 0..na {
+        if out[a] < 0.0 {
+            out[a] = 0.0;
+        }
+        sum += out[a];
+    }
+    if sum > 1e-12 {
+        let inv = 1.0 / sum;
+        for a in 0..na {
+            out[a] *= inv;
+        }
+    } else {
+        for a in 0..na {
+            out[a] = strat[a];
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TrainParams {
@@ -34,6 +236,10 @@ pub struct TrainParams {
     /// Optional snapshot prefix; if set, writes `.bp` snapshots in the second half of training.
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_count: usize,
+    /// Optional opponent population profile for Restricted Nash Response (`--profile exploit`).
+    pub opp_profile: OpponentProfile,
+    /// Probability `[0, 1]` that a non-traversing opponent acts according to `opp_profile` instead of Nash.
+    pub opp_mix: f32,
 }
 
 impl Default for TrainParams {
@@ -53,6 +259,8 @@ impl Default for TrainParams {
             checkpoint_interval: 250_000,
             snapshot_dir: None,
             snapshot_count: 0,
+            opp_profile: OpponentProfile::Gto,
+            opp_mix: 0.0,
         }
     }
 }
@@ -121,12 +329,16 @@ impl DealContext {
 }
 
 /// External-sampling MCCFR traversal for `traverser`, returning chip payoff for `traverser`.
+#[allow(clippy::too_many_arguments)]
 fn traverse(
     bp: &TrainingBlueprint,
     node_id: u32,
     traverser: usize,
     prune: bool,
     prune_threshold: i32,
+    opp_profile: OpponentProfile,
+    opp_mix: f32,
+    preflop_str: &[f32; 169],
     ctx: &mut DealContext,
     rng: &mut Rng,
 ) -> f64 {
@@ -180,6 +392,7 @@ fn traverse(
             street,
             num_actions,
             data_offset,
+            to_call,
             ..
         } => {
             let p = player as usize;
@@ -192,8 +405,44 @@ fn traverse(
             bp.regret_matching(offset, na, &mut strat);
 
             if p != traverser {
-                let a = rng.sample_probs(&strat[..na]);
-                return traverse(bp, kids[a], traverser, prune, prune_threshold, ctx, rng);
+                let a = if opp_profile != OpponentProfile::Gto
+                    && opp_mix > 0.0
+                    && rng.next_f32() < opp_mix
+                {
+                    let sb = match street {
+                        0 => 169,
+                        1 => bp.tree.config.flop_buckets,
+                        2 => bp.tree.config.turn_buckets,
+                        _ => bp.tree.config.river_buckets,
+                    };
+                    let mut dist = [0.0f32; 16];
+                    distort_opponent_strat(
+                        opp_profile,
+                        street,
+                        to_call,
+                        bucket,
+                        sb,
+                        bp.tree.node_actions(node_id),
+                        &strat,
+                        preflop_str,
+                        &mut dist,
+                    );
+                    rng.sample_probs(&dist[..na])
+                } else {
+                    rng.sample_probs(&strat[..na])
+                };
+                return traverse(
+                    bp,
+                    kids[a],
+                    traverser,
+                    prune,
+                    prune_threshold,
+                    opp_profile,
+                    opp_mix,
+                    preflop_str,
+                    ctx,
+                    rng,
+                );
             }
 
             let mut vals = [0.0f64; 16];
@@ -218,7 +467,18 @@ fn traverse(
                     continue;
                 }
                 explored[a] = true;
-                let v = traverse(bp, kids[a], traverser, prune, prune_threshold, ctx, rng);
+                let v = traverse(
+                    bp,
+                    kids[a],
+                    traverser,
+                    prune,
+                    prune_threshold,
+                    opp_profile,
+                    opp_mix,
+                    preflop_str,
+                    ctx,
+                    rng,
+                );
                 vals[a] = v;
                 node_ev += (strat[a] as f64) * v;
             }
@@ -235,12 +495,17 @@ fn traverse(
 /// walking the preflop tree once per synchronized batch carrying exact `own_reach[p][169]`
 /// accumulates exact Linear-CFR weighted $\pi_p^{\sigma^t}(I) \sigma^t(I, a)$ with zero Monte Carlo
 /// variance and negligible (<0.1%) overhead.
-fn accumulate_exact_preflop_avg(bp: &TrainingBlueprint, weight: f64) {
+fn accumulate_exact_preflop_avg(
+    bp: &TrainingBlueprint,
+    weight: f64,
+    visit_off_eq_children: bool,
+) {
     fn walk(
         bp: &TrainingBlueprint,
         node_id: u32,
         own_reach: &[[f64; 169]; 8],
         weight: f64,
+        visit_off_eq_children: bool,
     ) {
         let NodeKind::Decision {
             player,
@@ -288,10 +553,11 @@ fn accumulate_exact_preflop_avg(bp: &TrainingBlueprint, weight: f64) {
                     any_pos = true;
                 }
             }
-            // Still traverse even on low-reach lines early so every preflop node stays well-defined
-            // when later iterations visit it; skip only strictly zero branches if deep.
-            if any_pos {
-                walk(bp, kids[a], &next_reach, weight);
+            // In exploit/pop-prior training, Hero may never open-limp UTG (`any_pos == false`), yet
+            // downstream seats (`HJ..BB`, whose `own_reach` is still 1.0!) MUST accumulate their
+            // exact iso-raising / over-limping response to soft-pool opponent limps!
+            if any_pos || visit_off_eq_children {
+                walk(bp, kids[a], &next_reach, weight, visit_off_eq_children);
             }
         }
     }
@@ -300,7 +566,7 @@ fn accumulate_exact_preflop_avg(bp: &TrainingBlueprint, weight: f64) {
     for p in 0..bp.tree.config.num_players {
         init[p] = [1.0; 169];
     }
-    walk(bp, 0, &init, weight);
+    walk(bp, 0, &init, weight, visit_off_eq_children);
 }
 
 pub struct TrainReport {
@@ -333,14 +599,20 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
     }
     let mut snap_idx = 0usize;
     let mut snapshots_saved = Vec::new();
+    let preflop_str = preflop_strength_table();
+    let opp_profile = params.opp_profile;
+    let opp_mix = params.opp_mix.clamp(0.0, 1.0);
+    let visit_off_eq = opp_profile != OpponentProfile::Gto && opp_mix > 0.0;
 
     if verbose {
         eprintln!(
-            "[solver_v2] training {}p {}bb ({}) | nodes={} (pre={}, flop={}, turn={}, river={}) | \
+            "[solver_v2] training {}p {}bb ({}, opp={}@{:.2}) | nodes={} (pre={}, flop={}, turn={}, river={}) | \
              RAM={:.2} GB train / {:.2} GB live | threads={} | iters={}..{}",
             n_players,
             bp.tree.config.stack_bb,
             bp.tree.config.preset,
+            opp_profile.as_str(),
+            opp_mix,
             bp.tree.stats.total_nodes,
             bp.tree.stats.decision_nodes[0],
             bp.tree.stats.decision_nodes[1],
@@ -385,6 +657,9 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
                                 traverser,
                                 do_prune,
                                 params.prune_threshold,
+                                opp_profile,
+                                opp_mix,
+                                &preflop_str,
                                 &mut ctx,
                                 &mut rng,
                             );
@@ -399,7 +674,7 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
         bp.iterations.store(done, Ordering::Relaxed);
 
         // Accumulate exact preflop average strategy weighted by batch size (linearly discounted below).
-        accumulate_exact_preflop_avg(bp, 10_000.0);
+        accumulate_exact_preflop_avg(bp, 10_000.0, visit_off_eq);
 
         if done >= next_discount {
             bp.apply_linear_discount(nt);
@@ -457,5 +732,90 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
         elapsed_secs: elapsed,
         iters_per_sec: (done - start_iter) as f64 / elapsed,
         snapshots_saved,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LimpMode, SolverConfig};
+
+    #[test]
+    fn test_distort_opponent_strat_capped_limp_and_river_underbluff() {
+        let pstr = preflop_strength_table();
+        let acts_pf = [
+            Action { kind: ActionKind::Fold, amount: 0, pot_pct: 0.0 },
+            Action { kind: ActionKind::Call, amount: CHIPS_PER_BB, pot_pct: 0.0 }, // limp
+            Action { kind: ActionKind::Raise, amount: (2.5 * CHIPS_PER_BB as f64) as i32, pot_pct: 0.0 },
+        ];
+        let base_aa = [0.0f32, 0.0, 1.0];
+        let mut out = [0.0f32; 16];
+        // AA (cls 0) must stay pure raise (never limp-trapped by soft_pool)
+        distort_opponent_strat(OpponentProfile::SoftPool, 0, CHIPS_PER_BB, 0, 169, &acts_pf, &base_aa, &pstr, &mut out);
+        assert!(out[1] < 1e-6 && (out[2] - 1.0).abs() < 1e-5, "AA should not limp: {:?}", &out[..3]);
+
+        // 72o (cls 162, weak trash) must stay fold
+        let base_72 = [1.0f32, 0.0, 0.0];
+        distort_opponent_strat(OpponentProfile::SoftPool, 0, CHIPS_PER_BB, 162, 169, &acts_pf, &base_72, &pstr, &mut out);
+        assert!(out[0] > 0.99, "72o should stay fold: {:?}", &out[..3]);
+
+        // Suited connector (e.g. 76s: r=7, c=8 -> cls=7*13+8=99, mid-strength) must boost limp cleanly
+        let base_sc = [0.6f32, 0.0, 0.4];
+        distort_opponent_strat(OpponentProfile::SoftPool, 0, CHIPS_PER_BB, 99, 169, &acts_pf, &base_sc, &pstr, &mut out);
+        assert!(out[1] >= 0.40, "76s should gain capped limp mass: {:?}", &out[..3]);
+        assert!((out[0] + out[1] + out[2] - 1.0).abs() < 1e-5);
+
+        // River air (bucket 5 / 200) must suppress river bets into checks
+        let acts_rv = [
+            Action { kind: ActionKind::Check, amount: 0, pot_pct: 0.0 },
+            Action { kind: ActionKind::Bet, amount: 5000, pot_pct: 75.0 },
+        ];
+        let base_rv = [0.5f32, 0.5];
+        distort_opponent_strat(OpponentProfile::SoftPool, 3, 0, 5, 200, &acts_rv, &base_rv, &pstr, &mut out);
+        assert!(out[1] < 0.25 && out[0] > 0.75, "river air should under-bluff: {:?}", &out[..2]);
+        assert!((out[0] + out[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_new_5w_and_mtt_presets_json_roundtrip() {
+        for (name, st) in [
+            ("hu_mtt_server", 40.0),
+            ("6max_cash_5w_server", 100.0),
+            ("6max_cash_clean_5w", 200.0),
+            ("6max_cash_limp_5w", 100.0),
+            ("8max_cash_5w_server", 100.0),
+            ("8max_cash_deep_5w", 300.0),
+            ("8max_cash_limp_5w", 200.0),
+            ("8max_mtt_5w_server", 100.0),
+            ("8max_mtt_limp_5w", 50.0),
+            ("4max_mtt_server", 50.0),
+            ("3max_mtt_server", 50.0),
+        ] {
+            let n = if name.starts_with("hu") {
+                2
+            } else if name.starts_with("3max") {
+                3
+            } else if name.starts_with("4max") {
+                4
+            } else if name.starts_with("6max") {
+                6
+            } else {
+                8
+            };
+            let cfg = SolverConfig::preset(name, n, st).expect(name);
+            let j = cfg.to_json();
+            let rt = SolverConfig::from_json(&j).expect(name);
+            assert_eq!(cfg, rt, "JSON roundtrip mismatch for preset {}", name);
+            if name.contains("limp") {
+                assert_eq!(cfg.limp_mode, LimpMode::All);
+                assert!(cfg.max_overlimps > 0 && cfg.max_limp_iso_raises > 0);
+            }
+            if name.contains("_5w") {
+                assert_eq!(cfg.max_postflop_players, 5);
+                assert!(cfg.mw45_postflop.is_some());
+            }
+        }
+        let mtt100 = SolverConfig::preset("8max_mtt_5w_server", 8, 100.0).unwrap();
+        assert_eq!(mtt100.flop_buckets, 300);
     }
 }

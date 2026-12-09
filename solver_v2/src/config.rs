@@ -137,6 +137,12 @@ pub struct SolverConfig {
     pub rake_pct: f64,
     pub rake_cap_bb: f64,
     pub limp_mode: LimpMode,
+    /// Optional cap on how many players may voluntarily limp preflop (`0` = unlimited).
+    /// E.g. `4` allows up to 4 limpers + BB check = 5-way limped pot without 6-8-way limp bloat.
+    pub max_overlimps: u8,
+    /// Optional cap on preflop raises after a limp occurs (`0` = use `max_preflop_raises`).
+    /// E.g. `2` allows `limp -> iso -> limp-3bet/call` while pruning rare 8-seat 4-bet chains.
+    pub max_limp_iso_raises: u8,
     /// Preflop open-raise size in BB (non-SB).
     pub open_size_bb: f64,
     /// Optional multi-sizing preflop open sizes in BB (e.g. `[2.25, 2.75]` for HU 200bb).
@@ -178,11 +184,25 @@ pub struct SolverConfig {
     pub river_buckets: usize,
     /// Heads-up postflop menus [flop, turn, river].
     pub hu_postflop: [StreetMenu; 3],
-    /// Multi-way (3+ player) postflop menus [flop, turn, river].
+    /// Multi-way (3-player, or 3+ when `mw45_postflop` is None) postflop menus [flop, turn, river].
     pub mw_postflop: [StreetMenu; 3],
+    /// Optional lean postflop menus [flop, turn, river] used specifically for 4-5+ way pots
+    /// (`live_n >= 4`), giving a ~25-30x RAM reduction and higher visit density on 4-5-way flops
+    /// while keeping rich `hu_postflop` and `mw_postflop` (3-way) untouched.
+    pub mw45_postflop: Option<[StreetMenu; 3]>,
 }
 
 impl SolverConfig {
+    /// Lean 4-5+ way street menu: 1 bet size (50%) on F/T, 2 sizes (50/100%) on R, max 1 raise.
+    /// Current-street live search (`search.rs`) still solves 4-8 way unabstracted with full sizing;
+    /// this lean menu only governs blueprint 4-5 way continuation trees (~30x RAM reduction!).
+    pub fn lean_mw45_postflop() -> [StreetMenu; 3] {
+        [
+            StreetMenu { bet_pcts: vec![50.0], raise_pcts: vec![], bet_allin: false, raise_allin: true, max_raises: 1 },
+            StreetMenu { bet_pcts: vec![50.0], raise_pcts: vec![], bet_allin: false, raise_allin: true, max_raises: 1 },
+            StreetMenu { bet_pcts: vec![75.0], raise_pcts: vec![], bet_allin: false, raise_allin: true, max_raises: 1 },
+        ]
+    }
     pub fn default_open_bb(stack_bb: f64) -> f64 {
         if stack_bb <= 20.0 {
             2.0
@@ -216,6 +236,8 @@ impl SolverConfig {
                 rake_pct: 0.0,
                 rake_cap_bb: 0.0,
                 limp_mode: LimpMode::SbOnly,
+                max_overlimps: 0,
+                max_limp_iso_raises: 0,
                 open_size_bb,
                 open_sizes_bb: Vec::new(),
                 sb_open_size_bb,
@@ -245,6 +267,7 @@ impl SolverConfig {
                     StreetMenu { bet_pcts: vec![75.0], raise_pcts: vec![], bet_allin: false, raise_allin: true, max_raises: 2 },
                     StreetMenu { bet_pcts: vec![75.0], raise_pcts: vec![], bet_allin: false, raise_allin: true, max_raises: 2 },
                 ],
+                mw45_postflop: None,
             }),
             "medium" => Ok(Self {
                 preset: "medium".into(),
@@ -254,6 +277,8 @@ impl SolverConfig {
                 rake_pct: 0.0,
                 rake_cap_bb: 0.0,
                 limp_mode: LimpMode::SbOnly,
+                max_overlimps: 0,
+                max_limp_iso_raises: 0,
                 open_size_bb,
                 open_sizes_bb: Vec::new(),
                 sb_open_size_bb,
@@ -283,6 +308,7 @@ impl SolverConfig {
                     StreetMenu { bet_pcts: vec![33.0, 75.0], raise_pcts: vec![60.0], bet_allin: false, raise_allin: true, max_raises: 2 },
                     StreetMenu { bet_pcts: vec![33.0, 75.0], raise_pcts: vec![60.0], bet_allin: true, raise_allin: true, max_raises: 2 },
                 ],
+                mw45_postflop: None,
             }),
             "desktop_deep" => {
                 // Deepest configuration tuned for 32 GB desktop RAM (8-seat 100bb, 100 postflop buckets
@@ -317,6 +343,8 @@ impl SolverConfig {
                 rake_pct: 0.0,
                 rake_cap_bb: 0.0,
                 limp_mode: LimpMode::SbOnly,
+                max_overlimps: 0,
+                max_limp_iso_raises: 0,
                 open_size_bb,
                 open_sizes_bb: Vec::new(),
                 sb_open_size_bb,
@@ -346,6 +374,7 @@ impl SolverConfig {
                     StreetMenu { bet_pcts: vec![33.0, 75.0], raise_pcts: vec![60.0], bet_allin: false, raise_allin: true, max_raises: 2 },
                     StreetMenu { bet_pcts: vec![33.0, 75.0], raise_pcts: vec![60.0], bet_allin: true, raise_allin: true, max_raises: 2 },
                 ],
+                mw45_postflop: None,
             }),
             "3max" => {
                 let mut c = Self::preset("medium", 3, stack_bb)?;
@@ -516,8 +545,176 @@ impl SolverConfig {
                 ];
                 Ok(c)
             }
+            "hu_mtt_server" => {
+                // HU MTT (2-max, 0% rake, 0.125bb ante, SB limp + multi-open, 600 v2 buckets).
+                let mut c = Self::preset("hu200_multi", 2, stack_bb)?;
+                c.preset = "hu_mtt_server".into();
+                c.ante_bb = 0.125;
+                c.rake_pct = 0.0;
+                c.rake_cap_bb = 0.0;
+                c.open_size_bb = Self::default_open_bb(stack_bb);
+                c.open_sizes_bb = if stack_bb <= 25.0 { vec![2.0] } else { vec![2.0, 2.5] };
+                c.bb_iso_size_bb = if stack_bb <= 25.0 { 3.0 } else { 3.5 };
+                c.threebet_oop_mults = vec![3.5, 4.5];
+                c.max_preflop_raises = 4;
+                c.flop_buckets = 600;
+                c.turn_buckets = 600;
+                c.river_buckets = 600;
+                Ok(c)
+            }
+            "6max_cash_5w_server" => {
+                // Flagship 6-max Cash GTO with TRUE 5-way postflop (`mw45_postflop`), `--limp sb`,
+                // 3-way 3-bet pots, cold-call 3-bets, 800 SV2BKT02 buckets (~53 GB train -> ~14 GB live).
+                let mut c = Self::preset("6max_cash_server_max", 6, stack_bb)?;
+                c.preset = "6max_cash_5w_server".into();
+                c.limp_mode = LimpMode::SbOnly;
+                c.max_postflop_players = 5;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                Ok(c)
+            }
+            "6max_cash_clean_5w" => {
+                // High-density 6-max Cash GTO across 20-300bb (`--limp sb`, true 5-way via `mw45_postflop`,
+                // `max_preflop_raises=3`, 600 SV2BKT02 buckets; ExactPreflopLibrary handles 4b/5b/6b).
+                let mut c = Self::preset("6max_cash_local_max", 6, stack_bb)?;
+                c.preset = "6max_cash_clean_5w".into();
+                c.limp_mode = LimpMode::SbOnly;
+                c.max_postflop_players = 5;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                c.flop_buckets = 600;
+                c.turn_buckets = 600;
+                c.river_buckets = 600;
+                Ok(c)
+            }
+            "6max_cash_limp_5w" => {
+                // 6-max Cash `--limp all` with TRUE 5-way postflop (up to 4 limpers + BB or open + 4 callers)
+                // and capped limp-iso chains (`max_limp_iso_raises=2`). Used for both GTO & Exploit!
+                let mut c = Self::preset("6max_cash_local_max", 6, stack_bb)?;
+                c.preset = "6max_cash_limp_5w".into();
+                c.limp_mode = LimpMode::All;
+                c.max_overlimps = 4;
+                c.max_limp_iso_raises = 2;
+                c.max_postflop_players = 5;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                c.flop_buckets = 400;
+                c.turn_buckets = 400;
+                c.river_buckets = 400;
+                Ok(c)
+            }
+            "8max_cash_5w_server" => {
+                // Flagship 8-max Cash GTO (10-100bb) with TRUE 5-way postflop (`mw45_postflop`: all 70
+                // 4-way + 56 5-way seat combos), `--limp sb`, cold-call 3-bets, 400 SV2BKT02 buckets.
+                let mut c = Self::preset("8max_cash_server_max", 8, stack_bb)?;
+                c.preset = "8max_cash_5w_server".into();
+                c.limp_mode = LimpMode::SbOnly;
+                c.max_postflop_players = 5;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                Ok(c)
+            }
+            "8max_cash_deep_5w" => {
+                // Deep 8-max Cash GTO (200-300bb) with TRUE 5-way postflop (`mw45_postflop`), `--limp sb`,
+                // `max_preflop_raises=3`, `max_3bet_postflop=2`, 400 SV2BKT02 buckets (stays < 35 GB train!).
+                let mut c = Self::preset("6max_cash_local_max", 8, stack_bb)?;
+                c.preset = "8max_cash_deep_5w".into();
+                c.num_players = 8;
+                c.limp_mode = LimpMode::SbOnly;
+                c.max_postflop_players = 5;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                c.flop_buckets = 400;
+                c.turn_buckets = 400;
+                c.river_buckets = 400;
+                Ok(c)
+            }
+            "8max_cash_limp_5w" => {
+                // 8-max Cash `--limp all` with TRUE 5-way postflop (`mw45_postflop`), pruned limp-iso
+                // depth (`max_limp_iso_raises=2`) and stack-adaptive overlimps/buckets so EVERY stack
+                // from 10bb to 300bb stays <= 60 GB train RAM and <= 16 GB live .bp!
+                let mut c = Self::preset("6max_cash_local_max", 8, stack_bb)?;
+                c.preset = "8max_cash_limp_5w".into();
+                c.num_players = 8;
+                c.limp_mode = LimpMode::All;
+                c.max_overlimps = if stack_bb <= 50.0 { 3 } else { 2 };
+                c.max_limp_iso_raises = 2;
+                c.max_postflop_players = 5;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                let bkts = if stack_bb <= 100.0 { 300 } else { 200 };
+                c.flop_buckets = bkts;
+                c.turn_buckets = bkts;
+                c.river_buckets = bkts;
+                Ok(c)
+            }
+            "8max_mtt_5w_server" => {
+                // 8-max MTT GTO (0% rake, 0.125bb ante, `--limp sb`, TRUE 5-way postflop via `mw45_postflop`).
+                // Adapts 3-bet depth & buckets cleanly so EVERY stack 10-300bb stays <= 56 GB train / <= 16 GB live!
+                let mut c = if stack_bb <= 100.0 {
+                    Self::preset("8max_cash_5w_server", 8, stack_bb)?
+                } else {
+                    Self::preset("8max_cash_deep_5w", 8, stack_bb)?
+                };
+                c.preset = "8max_mtt_5w_server".into();
+                c.ante_bb = 0.125;
+                c.rake_pct = 0.0;
+                c.rake_cap_bb = 0.0;
+                c.open_size_bb = Self::default_open_bb(stack_bb);
+                c.sb_open_size_bb = Self::default_sb_open_bb(stack_bb);
+                if (75.0..=115.0).contains(&stack_bb) {
+                    c.flop_buckets = 300;
+                    c.turn_buckets = 300;
+                    c.river_buckets = 300;
+                }
+                Ok(c)
+            }
+            "8max_mtt_limp_5w" => {
+                // 8-max MTT `--limp all` (0% rake, 0.125bb ante, TRUE 5-way postflop via `mw45_postflop`).
+                let mut c = Self::preset("8max_cash_limp_5w", 8, stack_bb)?;
+                c.preset = "8max_mtt_limp_5w".into();
+                c.ante_bb = 0.125;
+                c.rake_pct = 0.0;
+                c.rake_cap_bb = 0.0;
+                c.open_size_bb = Self::default_open_bb(stack_bb);
+                c.sb_open_size_bb = Self::default_sb_open_bb(stack_bb);
+                Ok(c)
+            }
+            "4max_mtt_server" => {
+                // Native 4-handed Final Table MTT (`ante=0.125`, `rake=0`, `--limp all`, 4-way postflop, 600 bkt).
+                let mut c = Self::preset("rich", 4, stack_bb)?;
+                c.preset = "4max_mtt_server".into();
+                c.num_players = 4;
+                c.ante_bb = 0.125;
+                c.rake_pct = 0.0;
+                c.rake_cap_bb = 0.0;
+                c.limp_mode = LimpMode::All;
+                c.max_overlimps = 3;
+                c.max_limp_iso_raises = 2;
+                c.max_postflop_players = 4;
+                c.max_postflop_3bet_players = 3;
+                c.allow_cold_call_3bet = true;
+                c.mw45_postflop = Some(Self::lean_mw45_postflop());
+                c.flop_buckets = 600;
+                c.turn_buckets = 600;
+                c.river_buckets = 600;
+                Ok(c)
+            }
+            "3max_mtt_server" => {
+                // Native 3-handed Final Table MTT (`ante=0.125`, `rake=0`, `--limp all`, 3-way rich, 600 bkt).
+                let mut c = Self::preset("rich", 3, stack_bb)?;
+                c.preset = "3max_mtt_server".into();
+                c.num_players = 3;
+                c.ante_bb = 0.125;
+                c.rake_pct = 0.0;
+                c.rake_cap_bb = 0.0;
+                c.limp_mode = LimpMode::All;
+                c.max_overlimps = 2;
+                c.max_limp_iso_raises = 3;
+                c.max_postflop_players = 3;
+                c.max_postflop_3bet_players = 3;
+                c.allow_cold_call_3bet = true;
+                c.flop_buckets = 600;
+                c.turn_buckets = 600;
+                c.river_buckets = 600;
+                Ok(c)
+            }
             _ => Err(format!(
-                "unknown preset '{}' (expected: lean, medium, desktop_deep, rich, 3max, server, 6max_cash, 8max_cash, 6max_cash_local_max, 6max_cash_server_max, 8max_cash_server_max, hu200_multi, hu200_server_max)",
+                "unknown preset '{}' (expected: lean, medium, desktop_deep, rich, 3max, server, 6max_cash, 8max_cash, 6max_cash_local_max, 6max_cash_server_max, 8max_cash_server_max, hu200_multi, hu200_server_max, hu_mtt_server, 6max_cash_5w_server, 6max_cash_clean_5w, 6max_cash_limp_5w, 8max_cash_5w_server, 8max_cash_deep_5w, 8max_cash_limp_5w, 8max_mtt_5w_server, 8max_mtt_limp_5w, 4max_mtt_server, 3max_mtt_server)",
                 name
             )),
         }
@@ -532,6 +729,12 @@ impl SolverConfig {
         m.insert("rake_pct".into(), Json::Num(self.rake_pct));
         m.insert("rake_cap_bb".into(), Json::Num(self.rake_cap_bb));
         m.insert("limp_mode".into(), Json::Str(self.limp_mode.as_str().into()));
+        if self.max_overlimps > 0 {
+            m.insert("max_overlimps".into(), Json::Num(self.max_overlimps as f64));
+        }
+        if self.max_limp_iso_raises > 0 {
+            m.insert("max_limp_iso_raises".into(), Json::Num(self.max_limp_iso_raises as f64));
+        }
         m.insert("open_size_bb".into(), Json::Num(self.open_size_bb));
         if !self.open_sizes_bb.is_empty() {
             m.insert(
@@ -569,6 +772,12 @@ impl SolverConfig {
             "mw_postflop".into(),
             Json::Arr(self.mw_postflop.iter().map(|s| s.to_json()).collect()),
         );
+        if let Some(ref m45) = self.mw45_postflop {
+            m.insert(
+                "mw45_postflop".into(),
+                Json::Arr(m45.iter().map(|s| s.to_json()).collect()),
+            );
+        }
         Json::Obj(m)
     }
 
@@ -582,6 +791,8 @@ impl SolverConfig {
         if let Some(v) = j.get("rake_pct").and_then(|v| v.as_f64()) { c.rake_pct = v; }
         if let Some(v) = j.get("rake_cap_bb").and_then(|v| v.as_f64()) { c.rake_cap_bb = v; }
         if let Some(v) = j.get("limp_mode").and_then(|v| v.as_str()) { c.limp_mode = LimpMode::parse(v)?; }
+        if let Some(v) = j.get("max_overlimps").and_then(|v| v.as_usize()) { c.max_overlimps = v as u8; }
+        if let Some(v) = j.get("max_limp_iso_raises").and_then(|v| v.as_usize()) { c.max_limp_iso_raises = v as u8; }
         if let Some(v) = j.get("open_size_bb").and_then(|v| v.as_f64()) { c.open_size_bb = v; }
         if let Some(arr) = j.get("open_sizes_bb").and_then(|v| v.as_arr()) {
             c.open_sizes_bb = arr.iter().filter_map(|x| x.as_f64()).collect();
@@ -625,6 +836,16 @@ impl SolverConfig {
                 StreetMenu::from_json(&arr[1])?,
                 StreetMenu::from_json(&arr[2])?,
             ];
+        }
+        if let Some(arr) = j.get("mw45_postflop").and_then(|v| v.as_arr()) {
+            if arr.len() != 3 {
+                return Err("mw45_postflop must have 3 street menus".into());
+            }
+            c.mw45_postflop = Some([
+                StreetMenu::from_json(&arr[0])?,
+                StreetMenu::from_json(&arr[1])?,
+                StreetMenu::from_json(&arr[2])?,
+            ]);
         }
         Ok(c)
     }

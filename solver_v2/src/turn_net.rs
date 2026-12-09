@@ -1777,7 +1777,7 @@ impl TurnDataset {
 
 /// Heuristic preflop class strength score in `[0, 1]` for generating realistic HU & 6-max
 /// preflop ranges (pairs, broadways, suited aces/kings/connectors, gappers).
-fn preflop_class_strength(cls: usize) -> f32 {
+pub(crate) fn preflop_class_strength(cls: usize) -> f32 {
     let r = cls / 13;
     let c = cls % 13;
     let hi = (12 - r.min(c)) as f32; // 0=2 .. 12=A
@@ -1842,52 +1842,57 @@ fn sample_preflop_scenario(rng: &mut Rng) -> ([f32; 169], [f32; 169], f64, f64, 
         w
     };
 
-    // Choose rake regime (65% unraked HU 200bb/100bb/60bb, 35% raked 5%/3bb cash).
-    let is_raked = rng.next_f32() < 0.35;
+    // Choose rake regime (60% unraked HU/MTT/OpenPoker, 40% raked 5%/3bb online cash).
+    let is_raked = rng.next_f32() < 0.40;
     let (rake_pct, rake_cap_bb) = if is_raked { (0.05, 3.0) } else { (0.0, 0.0) };
 
-    // Choose effective stack depth.
+    // Choose effective stack depth across full 10-350bb range (MTT short -> 100bb -> 200bb HU -> 300bb deep).
     let u_stack = rng.next_f32();
-    let total_stack_bb: f64 = if !is_raked && u_stack < 0.52 {
+    let total_stack_bb: f64 = if u_stack < 0.12 {
+        // Deep 220-350bb (200-300bb cash, early MTT deepstacks, deep OpenPoker tables)
+        220.0 + (rng.next_f64() * 130.0)
+    } else if !is_raked && u_stack < 0.54 {
         // Heavy focus on HU 200bb (our frozen hu_flop benchmark & GTO Wizard depth!)
         180.0 + (rng.next_f64() * 40.0)
-    } else if u_stack < 0.80 {
-        80.0 + (rng.next_f64() * 45.0)
-    } else if u_stack < 0.93 {
-        35.0 + (rng.next_f64() * 45.0)
+    } else if u_stack < 0.78 {
+        80.0 + (rng.next_f64() * 50.0)
+    } else if u_stack < 0.91 {
+        30.0 + (rng.next_f64() * 50.0)
     } else {
-        18.0 + (rng.next_f64() * 20.0)
+        10.0 + (rng.next_f64() * 20.0)
     };
 
-    // Choose preflop pot archetype (enriched on 3-bet & 4-bet pots where deep XR leaves dominate EV).
+    // Choose preflop pot archetype (SRPs, OOP & IP 3-bet pots, 4-bet pots, limped, OOP-iso & IP-iso).
     let u_pot = rng.next_f32();
-    if u_pot < 0.36 {
-        // HU / 6-max SRP: IP opens wide, OOP defends condensed (3-betting top ~14%).
-        let pot = 4.5 + rng.next_f64() * 2.5;
+    if u_pot < 0.34 {
+        // HU / 6-max / 8-max / MTT SRP: IP opens, OOP defends condensed (3-betting top ~14%).
+        let pot = 4.5 + rng.next_f64() * 3.0;
         let ip_lo = 0.24 + rng.next_f32() * 0.20;
         let ip = make_range(rng, ip_lo, 1.1, 1.0);
         let oop_lo = 0.26 + rng.next_f32() * 0.18;
         let oop_hi = 0.80 + rng.next_f32() * 0.08;
         let oop = make_range(rng, oop_lo, oop_hi, 0.20);
         (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
-    } else if u_pot < 0.70 {
-        // 3-bet pot: OOP 3-bets polarized (top + suited wheel/broadway bluffs), IP calls condensed.
+    } else if u_pot < 0.65 {
+        // 3-bet pot: 65% OOP 3-bet vs IP call (BvB/HU/BB), 35% IP 3-bet vs OOP open-call (6m/8m CO/BTN vs EP).
         let pot = (16.0 + rng.next_f64() * 10.0).min(total_stack_bb * 0.75);
-        let oop_lo = 0.64 + rng.next_f32() * 0.08;
-        let mut oop = make_range(rng, oop_lo, 1.1, 1.0);
+        let ip_is_3bettor = rng.next_f32() < 0.35;
+        let agg_lo = 0.64 + rng.next_f32() * 0.08;
+        let mut agg = make_range(rng, agg_lo, 1.1, 1.0);
         // Add polarized suited bluff 3-bets (A2s-A5s, suited connectors/gappers).
         for cls in 0..169 {
             let r = cls / 13;
             let c = cls % 13;
             if r < c && base_str[cls] > 0.36 && base_str[cls] < 0.62 && rng.next_f32() < 0.32 {
-                oop[cls] = oop[cls].max(0.25 + 0.65 * rng.next_f32());
+                agg[cls] = agg[cls].max(0.25 + 0.65 * rng.next_f32());
             }
         }
-        let ip_lo = 0.46 + rng.next_f32() * 0.12;
-        let ip_hi = 0.86 + rng.next_f32() * 0.07;
-        let ip = make_range(rng, ip_lo, ip_hi, 0.30);
+        let def_lo = 0.46 + rng.next_f32() * 0.12;
+        let def_hi = 0.86 + rng.next_f32() * 0.07;
+        let def = make_range(rng, def_lo, def_hi, 0.30);
+        let (oop, ip) = if ip_is_3bettor { (def, agg) } else { (agg, def) };
         (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
-    } else if u_pot < 0.86 {
+    } else if u_pot < 0.80 {
         // 4-bet pot: narrow, polarized/top-heavy ranges, low-to-medium SPR.
         let pot = (38.0 + rng.next_f64() * 18.0).min(total_stack_bb * 0.85);
         let oop_lo = 0.74 + rng.next_f32() * 0.07;
@@ -1903,21 +1908,29 @@ fn sample_preflop_scenario(rng: &mut Rng) -> ([f32; 169], [f32; 169], f64, f64, 
             }
         }
         (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
+    } else if u_pot < 0.87 {
+        // Limped pot (HU BvB 2bb or MTT/ante/overlimp 2.5-4.5bb): very wide capped ranges, high SPR!
+        let pot = 2.0 + rng.next_f64() * 2.5;
+        let oop_lo = 0.12 + rng.next_f32() * 0.14;
+        let oop = make_range(rng, oop_lo, 0.76, 0.25);
+        let ip_lo = 0.14 + rng.next_f32() * 0.14;
+        let ip = make_range(rng, ip_lo, 0.74, 0.20);
+        (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
     } else if u_pot < 0.93 {
-        // Limped pot (HU SB limp / BB check): very wide ranges, huge SPR (20-100!).
-        let pot = 2.0;
-        let oop_lo = 0.12 + rng.next_f32() * 0.12;
-        let oop = make_range(rng, oop_lo, 0.78, 0.35);
-        let ip_lo = 0.16 + rng.next_f32() * 0.14;
-        let ip = make_range(rng, ip_lo, 0.74, 0.25);
-        (oop, ip, pot, (total_stack_bb - 1.0).max(4.0), rake_pct, rake_cap_bb)
-    } else {
-        // Limp-Iso pot (OOP iso-raises limp, IP calls): medium SPR, OOP linear-polarized.
+        // OOP Limp-Iso pot (SB limp -> BB iso-raise): medium SPR, OOP linear-polarized vs IP capped.
         let pot = 7.0 + rng.next_f64() * 4.0;
         let oop_lo = 0.44 + rng.next_f32() * 0.14;
         let oop = make_range(rng, oop_lo, 1.1, 1.0);
-        let ip_lo = 0.24 + rng.next_f32() * 0.14;
-        let ip = make_range(rng, ip_lo, 0.78, 0.20);
+        let ip_lo = 0.22 + rng.next_f32() * 0.14;
+        let ip = make_range(rng, ip_lo, 0.76, 0.15);
+        (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
+    } else {
+        // IP Limp-Iso pot (UTG/HJ/CO capped limper -> CO/BTN iso-raise): #1 live/weak-field 6m/8m pot!
+        let pot = 7.5 + rng.next_f64() * 5.0;
+        let ip_lo = 0.42 + rng.next_f32() * 0.14;
+        let ip = make_range(rng, ip_lo, 1.1, 1.0);
+        let oop_lo = 0.20 + rng.next_f32() * 0.15;
+        let oop = make_range(rng, oop_lo, 0.74, 0.12);
         (oop, ip, pot, (total_stack_bb - pot * 0.5).max(3.0), rake_pct, rake_cap_bb)
     }
 }

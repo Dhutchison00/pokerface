@@ -1015,10 +1015,25 @@ impl InferenceBlueprint {
     /// Export all preflop decision nodes with exact reach & strategy (169 classes) as JSON
     /// compatible with `preflop_hud/lines.py` and `gtopen.py` chart exports.
     pub fn export_preflop_json(&self, min_prob: f64) -> Json {
+        self.export_preflop_json_with_profile(min_prob, crate::mccfr::OpponentProfile::Gto, 0.0)
+    }
+
+    /// Export preflop charts to JSON. When `opp_profile != Gto && opp_mix > 0`, child reach and
+    /// branch probability follow `(1 - opp_mix) * hero_strat + opp_mix * opp_profile_strat` while
+    /// each node's exported `strategy` remains Hero's exact trained strategy (so off-equilibrium
+    /// opponent limp/call nodes stay exported with realistic soft-pool villain reaches!).
+    pub fn export_preflop_json_with_profile(
+        &self,
+        min_prob: f64,
+        opp_profile: crate::mccfr::OpponentProfile,
+        opp_mix: f32,
+    ) -> Json {
         let mut weights_169 = [0.0f64; NUM_PREFLOP_CLASSES];
         for c in 0..NUM_PREFLOP_CLASSES {
             weights_169[c] = preflop_class_combos(c).len() as f64 / 1326.0;
         }
+        let preflop_str = crate::mccfr::preflop_strength_table();
+        let opp_mix = opp_mix.clamp(0.0, 1.0);
 
         let n = self.tree.config.num_players;
         let mut meta_by_node: BTreeMap<u32, usize> = BTreeMap::new();
@@ -1028,6 +1043,7 @@ impl InferenceBlueprint {
 
         let mut lines_out: BTreeMap<String, Json> = BTreeMap::new();
 
+        #[allow(clippy::too_many_arguments)]
         fn walk(
             bp: &InferenceBlueprint,
             node_id: u32,
@@ -1035,6 +1051,9 @@ impl InferenceBlueprint {
             prob: f64,
             rare: f64,
             min_prob: f64,
+            opp_profile: crate::mccfr::OpponentProfile,
+            opp_mix: f32,
+            preflop_str: &[f32; 169],
             weights_169: &[f64; NUM_PREFLOP_CLASSES],
             meta_by_node: &BTreeMap<u32, usize>,
             out: &mut BTreeMap<String, Json>,
@@ -1046,6 +1065,7 @@ impl InferenceBlueprint {
                 player,
                 street,
                 num_actions,
+                to_call,
                 ..
             } = bp.tree.nodes[node_id as usize]
             else {
@@ -1060,11 +1080,33 @@ impl InferenceBlueprint {
             let kids = bp.tree.node_children(node_id);
 
             let mut strat = vec![vec![0.0f64; NUM_PREFLOP_CLASSES]; na];
+            let mut walk_strat = vec![vec![0.0f64; NUM_PREFLOP_CLASSES]; na];
             let mut probs = [0.0f32; 16];
+            let mut dist = [0.0f32; 16];
+            let use_opp = opp_profile != crate::mccfr::OpponentProfile::Gto && opp_mix > 0.0;
             for h in 0..NUM_PREFLOP_CLASSES {
                 bp.strategy(node_id, h, &mut probs);
+                if use_opp {
+                    crate::mccfr::distort_opponent_strat(
+                        opp_profile,
+                        0,
+                        to_call,
+                        h,
+                        NUM_PREFLOP_CLASSES,
+                        acts,
+                        &probs,
+                        preflop_str,
+                        &mut dist,
+                    );
+                }
                 for a in 0..na {
-                    strat[a][h] = probs[a] as f64;
+                    let hs = probs[a] as f64;
+                    strat[a][h] = hs;
+                    walk_strat[a][h] = if use_opp {
+                        (1.0 - opp_mix as f64) * hs + (opp_mix as f64) * (dist[a] as f64)
+                    } else {
+                        hs
+                    };
                 }
             }
 
@@ -1119,12 +1161,12 @@ impl InferenceBlueprint {
                 .sum();
             for a in 0..na {
                 let act_mass: f64 = (0..NUM_PREFLOP_CLASSES)
-                    .map(|h| weights_169[h] * reaches[p][h] * strat[a][h])
+                    .map(|h| weights_169[h] * reaches[p][h] * walk_strat[a][h])
                     .sum();
                 let freq = if reach_mass > 1e-12 { act_mass / reach_mass } else { 0.0 };
                 let mut next_r = *reaches;
                 for h in 0..NUM_PREFLOP_CLASSES {
-                    next_r[p][h] *= strat[a][h];
+                    next_r[p][h] *= walk_strat[a][h];
                 }
                 walk(
                     bp,
@@ -1133,6 +1175,9 @@ impl InferenceBlueprint {
                     prob * freq,
                     rare.min(freq),
                     min_prob,
+                    opp_profile,
+                    opp_mix,
+                    preflop_str,
                     weights_169,
                     meta_by_node,
                     out,
@@ -1151,6 +1196,9 @@ impl InferenceBlueprint {
             1.0,
             1.0,
             min_prob,
+            opp_profile,
+            opp_mix,
+            &preflop_str,
             &weights_169,
             &meta_by_node,
             &mut lines_out,
@@ -1159,6 +1207,10 @@ impl InferenceBlueprint {
         let mut root = BTreeMap::new();
         root.insert("config".into(), self.tree.config.to_json());
         root.insert("iterations".into(), Json::Num(self.iterations as f64));
+        if opp_profile != crate::mccfr::OpponentProfile::Gto && opp_mix > 0.0 {
+            root.insert("opp_profile".into(), Json::Str(opp_profile.as_str().into()));
+            root.insert("opp_mix".into(), Json::Num(opp_mix as f64));
+        }
         root.insert("lines".into(), Json::Obj(lines_out));
         Json::Obj(root)
     }

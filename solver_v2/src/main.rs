@@ -28,7 +28,7 @@ use arena::{run_match, AgentKind};
 use blueprint::{InferenceBlueprint, TrainingBlueprint};
 use config::{LimpMode, OverflowMode, SolverConfig};
 use json::Json;
-use mccfr::{train, TrainParams};
+use mccfr::{train, OpponentProfile, TrainParams};
 use search::{run_search_cached_with_net, run_search_with_net, SearchCache, SearchRequest};
 use tree::GameTree;
 
@@ -66,17 +66,36 @@ fn build_config_from_args(args: &[String]) -> Result<SolverConfig, String> {
         SolverConfig::load_file(path)?
     } else {
         let preset = get_arg(args, "--preset").unwrap_or_else(|| "lean".into());
+        let default_players = match preset.to_ascii_lowercase().as_str() {
+            "hu200_multi" | "hu200_server_max" | "hu_mtt_server" => 2,
+            "3max" | "3max_mtt_server" => 3,
+            "4max_mtt_server" => 4,
+            "6max_cash"
+            | "6max_cash_local_max"
+            | "6max_cash_server_max"
+            | "6max_cash_5w_server"
+            | "6max_cash_clean_5w"
+            | "6max_cash_limp_5w" => 6,
+            _ => 8,
+        };
         let players: usize = get_arg(args, "--players")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(8);
+            .unwrap_or(default_players);
         let default_stack = match preset.to_ascii_lowercase().as_str() {
-            "hu200_multi" | "hu200_server_max" => 200.0,
+            "hu200_multi" | "hu200_server_max" | "8max_cash_deep_5w" => 200.0,
             "6max_cash"
             | "8max_cash"
             | "6max_cash_local_max"
             | "6max_cash_server_max"
             | "8max_cash_server_max"
+            | "6max_cash_5w_server"
+            | "6max_cash_clean_5w"
+            | "6max_cash_limp_5w"
+            | "8max_cash_5w_server"
+            | "8max_cash_limp_5w"
+            | "8max_mtt_5w_server"
             | "desktop_deep" => 100.0,
+            "8max_mtt_limp_5w" | "4max_mtt_server" | "3max_mtt_server" => 50.0,
             _ => 40.0,
         };
         let stack: f64 = get_arg(args, "--stack")
@@ -91,6 +110,9 @@ fn build_config_from_args(args: &[String]) -> Result<SolverConfig, String> {
     if let Some(v) = get_arg(args, "--rake-pct").and_then(|s| s.parse().ok()) { cfg.rake_pct = v; }
     if let Some(v) = get_arg(args, "--rake-cap").and_then(|s| s.parse().ok()) { cfg.rake_cap_bb = v; }
     if let Some(v) = get_arg(args, "--limp") { cfg.limp_mode = LimpMode::parse(&v)?; }
+    if let Some(v) = get_arg(args, "--max-overlimps").and_then(|s| s.parse().ok()) { cfg.max_overlimps = v; }
+    if let Some(v) = get_arg(args, "--max-limp-iso-raises").and_then(|s| s.parse().ok()) { cfg.max_limp_iso_raises = v; }
+    if has_flag(args, "--mw45-lean") { cfg.mw45_postflop = Some(SolverConfig::lean_mw45_postflop()); }
     if let Some(v) = get_arg(args, "--overflow") { cfg.overflow_mode = OverflowMode::parse(&v)?; }
     if let Some(v) = get_arg(args, "--max-postflop").and_then(|s| s.parse().ok()) { cfg.max_postflop_players = v; }
     if let Some(v) = get_arg(args, "--max-3bet-postflop").and_then(|s| s.parse().ok()) { cfg.max_postflop_3bet_players = v; }
@@ -202,6 +224,15 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     if let Some(v) = get_arg(args, "--ckpt-every").and_then(|s| s.parse().ok()) { params.checkpoint_interval = v; }
     if let Some(v) = get_arg(args, "--snap-dir") { params.snapshot_dir = Some(PathBuf::from(v)); }
     if let Some(v) = get_arg(args, "--snaps").and_then(|s| s.parse().ok()) { params.snapshot_count = v; }
+    if let Some(v) = get_arg(args, "--opp-profile") {
+        params.opp_profile = OpponentProfile::parse(&v)?;
+        if get_arg(args, "--opp-mix").is_none() && params.opp_profile != OpponentProfile::Gto {
+            params.opp_mix = 0.50;
+        }
+    }
+    if let Some(v) = get_arg(args, "--opp-mix").and_then(|s| s.parse().ok()) {
+        params.opp_mix = v;
+    }
 
     let verbose = !has_flag(args, "--quiet");
     let rep = train(&bp, &params, verbose);
@@ -250,7 +281,15 @@ fn load_inference_bp(args: &[String]) -> Result<InferenceBlueprint, String> {
 fn cmd_export_preflop(args: &[String]) -> Result<(), String> {
     let bp = load_inference_bp(args)?;
     let min_prob: f64 = get_arg(args, "--min-prob").and_then(|s| s.parse().ok()).unwrap_or(1e-5);
-    let j = bp.export_preflop_json(min_prob);
+    let opp_profile = if let Some(v) = get_arg(args, "--opp-profile") {
+        OpponentProfile::parse(&v)?
+    } else {
+        OpponentProfile::Gto
+    };
+    let opp_mix: f32 = get_arg(args, "--opp-mix")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| if opp_profile != OpponentProfile::Gto { 0.50 } else { 0.0 });
+    let j = bp.export_preflop_json_with_profile(min_prob, opp_profile, opp_mix);
     if let Some(out) = get_arg(args, "--out") {
         std::fs::write(&out, j.to_string_compact()).map_err(|e| e.to_string())?;
         eprintln!("[solver_v2] exported preflop charts -> {}", out);
@@ -413,7 +452,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     "preflop" => match bp.as_ref() {
                         Some(b) => {
                             let min_p = j.get("min_prob").and_then(|v| v.as_f64()).unwrap_or(1e-5);
-                            b.export_preflop_json(min_p).to_string_compact()
+                            let opp_prof = j
+                                .get("opp_profile")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| OpponentProfile::parse(s).ok())
+                                .unwrap_or(OpponentProfile::Gto);
+                            let opp_mix = j
+                                .get("opp_mix")
+                                .and_then(|v| v.as_f64())
+                                .map(|v| v as f32)
+                                .unwrap_or_else(|| if opp_prof != OpponentProfile::Gto { 0.50 } else { 0.0 });
+                            b.export_preflop_json_with_profile(min_p, opp_prof, opp_mix).to_string_compact()
                         }
                         None => "{\"error\":\"no blueprint loaded\"}".to_string(),
                     },

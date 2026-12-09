@@ -65,10 +65,17 @@ def _rake_tag(rake_pct: float, rake_cap_bb: float) -> str:
     return f"r{rp_s}c{rc_s}"
 
 
-def table_filename(num_players: int, stack_bb: float, rake_pct: float, rake_cap_bb: float) -> str:
+def table_filename(
+    num_players: int,
+    stack_bb: float,
+    rake_pct: float,
+    rake_cap_bb: float,
+    limp: bool = False,
+) -> str:
     prefix = "hu" if num_players == 2 else f"cash{num_players}"
     st_s = f"{stack_bb:g}".replace(".", "p")
-    return f"{prefix}_s{st_s}_{_rake_tag(rake_pct, rake_cap_bb)}.npz"
+    limp_s = "_limp" if (limp and num_players >= 4) else ""
+    return f"{prefix}_s{st_s}_{_rake_tag(rake_pct, rake_cap_bb)}{limp_s}.npz"
 
 
 # ------------------------------------------------------------------ GTOpen tree specs
@@ -143,9 +150,10 @@ def build_multiway_cash_config(
     stack_bb: float,
     rake_pct: float = 5.0,
     rake_cap_bb: float = 3.0,
+    limp: bool = False,
 ) -> dict[str, Any]:
-    """Dedicated 6-max or 8-max Cash PreflopConfig (0 ante, exact no-flop-no-drop rake,
-    leafnet v3 + exact 169x169 card removal + caller squeeze sizing)."""
+    """Dedicated 3..8-max Cash PreflopConfig (0 ante, exact no-flop-no-drop rake,
+    leafnet v3 + exact 169x169 card removal + caller squeeze sizing + optional open/over-limp)."""
     assert 3 <= num_players <= 8
     rp = rake_pct * 100.0 if 0.0 < rake_pct < 1.0 else rake_pct
     names = list(POSITION_NAMES[num_players])
@@ -154,17 +162,17 @@ def build_multiway_cash_config(
     posts[-1] = 1.0
     sb_idx = num_players - 2
 
-    open_sz = 2.2 if stack_bb <= 45.0 else 2.5
-    sb_sz = 2.75 if stack_bb <= 45.0 else 3.0
+    open_sz = 2.0 if stack_bb <= 25.0 else (2.2 if stack_bb <= 45.0 else 2.5)
+    sb_sz = 2.5 if stack_bb <= 25.0 else (2.75 if stack_bb <= 45.0 else 3.0)
     by_seat = [[] for _ in range(num_players)]
     by_seat[sb_idx] = [sb_sz]
 
-    return {
+    cfg = {
         "positions": names,
         "stack": float(stack_bb),
         "ante": 0.0,
         "posts": posts,
-        "limp": False,
+        "limp": bool(limp),
         "open_raises": [open_sz],
         "open_raises_by_seat": by_seat,
         "raise_mults": [3.0],
@@ -172,7 +180,7 @@ def build_multiway_cash_config(
         "fourbet_mults": [2.4],
         "fourbet_mults_oop": [2.5],
         "caller_extra": 1.0,
-        "max_raises": 4 if stack_bb >= 50.0 else 3,
+        "max_raises": 3 if (limp or stack_bb < 50.0) else 4,
         "add_allin": True,
         "allin_threshold": 0.40,
         "rake_pct": float(rp),
@@ -182,6 +190,10 @@ def build_multiway_cash_config(
         "leaf_net": "v3",
         "card_removal": True,
     }
+    if limp:
+        # Match +1bb per limper iso sizing (e.g., 3.5bb iso over 1 limper at >=50bb).
+        cfg["limper_extra"] = round(max(1.0, 3.5 - open_sz), 3)
+    return cfg
 
 
 # ------------------------------------------------------------------ GPU solve & multi-sizing export
@@ -692,8 +704,8 @@ class ExactPreflopLibrary:
 
     def __init__(self, lib_dir: str | None = None):
         self.lib_dir = lib_dir or PREFLOP_LIB_DIR
-        self._tables: dict[tuple[int, str, float], ExactPreflopTable] = {}
-        self._index: dict[tuple[int, str], list[tuple[float, str]]] = {}
+        self._tables: dict[str, ExactPreflopTable] = {}
+        self._index: dict[tuple[int, str, bool], list[tuple[float, str]]] = {}
         self.scan()
 
     def scan(self) -> None:
@@ -713,25 +725,42 @@ class ExactPreflopLibrary:
                 n = len(cfg["positions"])
                 st = float(cfg["stack"])
                 rtag = _rake_tag(float(cfg.get("rake_pct") or 0.0), float(cfg.get("rake_cap") or 0.0))
-                self._index.setdefault((n, rtag), []).append((st, full))
+                has_limp = bool(cfg.get("limp"))
+                self._index.setdefault((n, rtag, has_limp), []).append((st, full))
             except Exception:
                 continue
         for k in self._index:
             self._index[k].sort(key=lambda t: t[0])
 
-    def has_tables(self, num_players: int, rake_pct: float = 0.0, rake_cap_bb: float = 0.0) -> bool:
+    def has_tables(
+        self,
+        num_players: int,
+        rake_pct: float = 0.0,
+        rake_cap_bb: float = 0.0,
+        prefer_limp: bool | None = None,
+    ) -> bool:
         rtag = _rake_tag(rake_pct, rake_cap_bb)
-        if (num_players, rtag) in self._index:
+        if prefer_limp is not None and (num_players, rtag, prefer_limp) in self._index:
             return True
-        return any(n == num_players for (n, _) in self._index)
+        if (num_players, rtag, False) in self._index or (num_players, rtag, True) in self._index:
+            return True
+        return any(n == num_players for (n, _, _) in self._index)
 
-    def _get_table(self, num_players: int, rtag: str, stack_bb: float, path: str) -> ExactPreflopTable:
-        key = (num_players, rtag, stack_bb)
-        tbl = self._tables.get(key)
+    def _get_table(self, path: str) -> ExactPreflopTable:
+        tbl = self._tables.get(path)
         if tbl is None:
             tbl = ExactPreflopTable(path)
-            self._tables[key] = tbl
+            self._tables[path] = tbl
         return tbl
+
+    @staticmethod
+    def _steps_have_limp(steps: list[tuple[str, str, float]]) -> bool:
+        for _, kind, _ in steps:
+            if kind in ("r", "j", "raise", "allin"):
+                return False
+            if kind in ("c", "call"):
+                return True
+        return False
 
     def _select_tables(
         self,
@@ -739,45 +768,55 @@ class ExactPreflopLibrary:
         eff_stack_bb: float,
         rake_pct: float = 0.0,
         rake_cap_bb: float = 0.0,
+        prefer_limp: bool = False,
     ) -> list[tuple[ExactPreflopTable, float]]:
         """Pick 1 exact or 2 log-interpolated tables bracketing `eff_stack_bb`."""
         rtag = _rake_tag(rake_pct, rake_cap_bb)
-        cands = self._index.get((num_players, rtag))
+        limp_order = (True, False) if (prefer_limp or num_players <= 3) else (False, True)
+        cands = None
+        for lp in limp_order:
+            if (num_players, rtag, lp) in self._index:
+                cands = self._index[(num_players, rtag, lp)]
+                break
         if not cands:
             # Prefer same rake/unraked sign if exact cap tag differs
             want_raked = rtag != "r0"
-            for (n, rt), lst in self._index.items():
-                if n == num_players and (rt != "r0") == want_raked:
-                    cands = lst
-                    rtag = rt
+            for lp in limp_order:
+                for (n, rt, hlp), lst in self._index.items():
+                    if n == num_players and hlp == lp and (rt != "r0") == want_raked:
+                        cands = lst
+                        break
+                if cands:
                     break
         if not cands:
-            for (n, rt), lst in self._index.items():
-                if n == num_players:
-                    cands = lst
-                    rtag = rt
+            for lp in limp_order:
+                for (n, _, hlp), lst in self._index.items():
+                    if n == num_players and hlp == lp:
+                        cands = lst
+                        break
+                if cands:
                     break
         if not cands:
             return []
 
         if len(cands) == 1 or eff_stack_bb <= cands[0][0] * 1.03:
-            return [(self._get_table(num_players, rtag, cands[0][0], cands[0][1]), 1.0)]
+            return [(self._get_table(cands[0][1]), 1.0)]
         if eff_stack_bb >= cands[-1][0] * 0.97:
-            return [(self._get_table(num_players, rtag, cands[-1][0], cands[-1][1]), 1.0)]
+            return [(self._get_table(cands[-1][1]), 1.0)]
 
         for i in range(len(cands) - 1):
             s_lo, p_lo = cands[i]
             s_hi, p_hi = cands[i + 1]
             if s_lo <= eff_stack_bb <= s_hi:
                 if abs(eff_stack_bb - s_lo) <= 0.04 * s_lo:
-                    return [(self._get_table(num_players, rtag, s_lo, p_lo), 1.0)]
+                    return [(self._get_table(p_lo), 1.0)]
                 if abs(s_hi - eff_stack_bb) <= 0.04 * s_hi:
-                    return [(self._get_table(num_players, rtag, s_hi, p_hi), 1.0)]
+                    return [(self._get_table(p_hi), 1.0)]
                 alpha = (math.log(eff_stack_bb) - math.log(s_lo)) / (math.log(s_hi) - math.log(s_lo))
-                t_lo = self._get_table(num_players, rtag, s_lo, p_lo)
-                t_hi = self._get_table(num_players, rtag, s_hi, p_hi)
+                t_lo = self._get_table(p_lo)
+                t_hi = self._get_table(p_hi)
                 return [(t_lo, 1.0 - alpha), (t_hi, alpha)]
-        return [(self._get_table(num_players, rtag, cands[-1][0], cands[-1][1]), 1.0)]
+        return [(self._get_table(cands[-1][1]), 1.0)]
 
     @staticmethod
     def map_pos(pos: str, num_players: int) -> str:
@@ -799,11 +838,15 @@ class ExactPreflopLibrary:
         rake_pct: float = 0.0,
         rake_cap_bb: float = 0.0,
         actual_high_bet_bb: float | None = None,
+        prefer_limp: bool | None = None,
     ) -> dict[str, Any] | None:
         """Query exact/interpolated preflop policy and 169-class ranges for any table size & stack."""
         norm_steps = [(self.map_pos(p, num_players), s, float(a)) for (p, s, a) in pre_steps]
         norm_hero = self.map_pos(hero_pos, num_players) if hero_pos is not None else None
-        selected = self._select_tables(num_players, eff_stack_bb, rake_pct, rake_cap_bb)
+        use_limp = self._steps_have_limp(norm_steps) if prefer_limp is None else bool(prefer_limp)
+        selected = self._select_tables(
+            num_players, eff_stack_bb, rake_pct, rake_cap_bb, prefer_limp=use_limp
+        )
         if not selected:
             return None
 
@@ -945,8 +988,10 @@ def main(argv: list[str] | None = None) -> int:
     p_hu.add_argument("--out-dir", default=PREFLOP_LIB_DIR)
 
     p_6 = sub.add_parser("solve-6max", help="Solve 6-max Cash multi-stack preflop tables on GPU")
-    p_6.add_argument("--stacks", default="40,60,100,150")
+    p_6.add_argument("--stacks", default="10,20,35,50,100,150,200,300")
     p_6.add_argument("--rakes", default="5:3,0:0")
+    p_6.add_argument("--limp", action="store_true", help="Enable open-limp & over-limp preflop tree")
+    p_6.add_argument("--skip-existing", action="store_true", help="Skip already exported .npz files")
     p_6.add_argument("--target-gap", type=float, default=0.006)
     p_6.add_argument("--max-iters", type=int, default=2000)
     p_6.add_argument("--min-prob", type=float, default=1e-5)
@@ -954,8 +999,10 @@ def main(argv: list[str] | None = None) -> int:
     p_6.add_argument("--out-dir", default=PREFLOP_LIB_DIR)
 
     p_8 = sub.add_parser("solve-8max", help="Solve 8-max Cash preflop tables on GPU")
-    p_8.add_argument("--stacks", default="100")
+    p_8.add_argument("--stacks", default="10,20,35,50,100,200,300")
     p_8.add_argument("--rakes", default="5:3")
+    p_8.add_argument("--limp", action="store_true", help="Enable open-limp & over-limp preflop tree")
+    p_8.add_argument("--skip-existing", action="store_true", help="Skip already exported .npz files")
     p_8.add_argument("--target-gap", type=float, default=0.012)
     p_8.add_argument("--max-iters", type=int, default=1200)
     p_8.add_argument("--min-prob", type=float, default=5e-5)
@@ -1005,10 +1052,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "solve-6max":
         for st in stacks:
             for rp, rc in rakes:
-                if rp == 0.0 and st != 100.0:
-                    continue  # Unraked 6-max only needed at 100bb
-                cfg = build_multiway_cash_config(6, st, rake_pct=rp, rake_cap_bb=rc)
-                out_p = os.path.join(args.out_dir, table_filename(6, st, rp, rc))
+                out_p = os.path.join(args.out_dir, table_filename(6, st, rp, rc, limp=args.limp))
+                if args.skip_existing and os.path.isfile(out_p):
+                    print(f"[preflop_lib] skipping existing {out_p}", flush=True)
+                    continue
+                cfg = build_multiway_cash_config(6, st, rake_pct=rp, rake_cap_bb=rc, limp=args.limp)
                 solve_and_export(
                     cfg,
                     out_p,
@@ -1024,8 +1072,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "solve-8max":
         for st in stacks:
             for rp, rc in rakes:
-                cfg = build_multiway_cash_config(8, st, rake_pct=rp, rake_cap_bb=rc)
-                out_p = os.path.join(args.out_dir, table_filename(8, st, rp, rc))
+                out_p = os.path.join(args.out_dir, table_filename(8, st, rp, rc, limp=args.limp))
+                if args.skip_existing and os.path.isfile(out_p):
+                    print(f"[preflop_lib] skipping existing {out_p}", flush=True)
+                    continue
+                cfg = build_multiway_cash_config(8, st, rake_pct=rp, rake_cap_bb=rc, limp=args.limp)
                 solve_and_export(
                     cfg,
                     out_p,

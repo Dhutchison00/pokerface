@@ -90,6 +90,10 @@ def game_config(n, stack, dead, limp, game=None, leaf_net="v3"):
 
 
 # ---------------------------------------------------------------- GTOpen server
+def _gtopen_server_bin() -> str:
+    return "gto-server.exe" if os.name == "nt" else "gto-server"
+
+
 def find_gtopen_dir(arg=None):
     cand = arg or os.environ.get("HUD_GTOPEN_DIR")
     if not cand:
@@ -98,8 +102,9 @@ def find_gtopen_dir(arg=None):
                 cand = json.load(f).get("gtopen_dir")
         except (OSError, ValueError):
             cand = None
-    if not cand or not os.path.isfile(os.path.join(cand, "target", "release", "gto-server.exe")):
-        sys.exit("GTOpen not found: pass --gtopen-dir, set HUD_GTOPEN_DIR, or add \"gtopen_dir\" to "
+    exe_name = _gtopen_server_bin()
+    if not cand or not os.path.isfile(os.path.join(cand, "target", "release", exe_name)):
+        sys.exit(f"GTOpen not found ({exe_name}): pass --gtopen-dir, set HUD_GTOPEN_DIR, or add \"gtopen_dir\" to "
                  "config.json (a checkout built with: cargo build --release -p server --features gpu)")
     return cand
 
@@ -126,7 +131,7 @@ class Server:
         nvrtc = os.path.join(self.dir, ".cuda-nvrtc", "nvidia", "cuda_nvrtc", "bin")
         if os.path.isdir(nvrtc):
             env["PATH"] = nvrtc + os.pathsep + env.get("PATH", "")
-        exe = self.exe or os.path.join(self.dir, "target", "release", "gto-server.exe")
+        exe = self.exe or os.path.join(self.dir, "target", "release", _gtopen_server_bin())
         self._log = open(self.log_path, "a")
         self.proc = subprocess.Popen([exe], cwd=self.dir, env=env, stdout=self._log, stderr=subprocess.STDOUT)
         for _ in range(120):

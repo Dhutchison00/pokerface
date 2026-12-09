@@ -20,8 +20,11 @@ Designed around Scope #2:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
+import math
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -81,7 +84,7 @@ class SolverV2ChartStore:
             self._index, self._mtime = self._scan(), mtime
             self._cache = {}
 
-    def _scan(self) -> list[tuple[int, float, float, int, int, str, str]]:
+    def _scan(self) -> list[tuple[int, float, float, int, int, str, str, str]]:
         index = []
         if os.path.isdir(self.dir):
             for fn in sorted(os.listdir(self.dir)):
@@ -97,6 +100,10 @@ class SolverV2ChartStore:
                         and int(m.get("iterations") or 0) >= self.min_iters
                         and "lines__index" in z.files
                     ):
+                        prof = str(m.get("profile") or "").lower()
+                        if not prof:
+                            fn_l = fn.lower()
+                            prof = "exploit" if ("exploit" in fn_l or "soft_pool" in fn_l or "limp_station" in fn_l) else "gto"
                         index.append((
                             int(m["n"]),
                             float(m["stack"]),
@@ -104,18 +111,20 @@ class SolverV2ChartStore:
                             int(m.get("iterations") or 0),
                             _bkt_count_from_name(fn),
                             str(m.get("tag") or ""),
+                            prof,
                             path,
                         ))
                 except Exception:
                     continue
         return index
 
-    def get(self, n: int, eff: float, dead: float, tag: str = "") -> Any:
+    def get(self, n: int, eff: float, dead: float, tag: str = "", profile: str = "gto") -> Any:
         from .gtopen import GtopenChart
         self._refresh()
         assert self._index is not None
+        want_prof = (profile or "gto").lower()
         best = None
-        for (fn, fs, fd, iters, bkts, ft, path) in self._index:
+        for (fn, fs, fd, iters, bkts, ft, fprof, path) in self._index:
             if fn != n or abs(fd - dead) > self.tol:
                 continue
             tag_exact = (ft == tag)
@@ -125,8 +134,12 @@ class SolverV2ChartStore:
                     continue
             if eff < 0.5 * fs:
                 continue
+            prof_mismatch = (fprof != want_prof)
+            if want_prof == "gto" and prof_mismatch:
+                # Never leak an exploit chart into a pure GTO query!
+                continue
             rel_stack = abs(eff - fs) / max(fs, 1.0)
-            rank = (not tag_exact, rel_stack, abs(fd - dead), -bkts, -iters)
+            rank = (prof_mismatch, not tag_exact, rel_stack, abs(fd - dead), -bkts, -iters)
             if best is None or rank < best[0]:
                 best = (rank, path)
         if best is None:
@@ -231,7 +244,9 @@ def find_best_blueprint(
         return bp_override, bkt_override or _infer_buckets_for_bp(bp_override)
 
     preferred = (
+        ("bp_n6_s100_cash_5w_server_800bkt.bp", "buckets_800_v2.bkt"),
         ("bp_n6_s100_cash_server_max_800bkt.bp", "buckets_800_v2.bkt"),
+        ("bp_n8_s100_cash_5w_server_400bkt.bp", "buckets_400_v2.bkt"),
         ("bp_n8_s100_cash_server_max_400bkt.bp", "buckets_400_v2.bkt"),
         ("bp_n6_s100_cash_local_max_300bkt.bp", "buckets_300_v2.bkt"),
         ("bp_n6_s100_cash_local_max_600bkt.bp", "buckets_600_v2.bkt"),
@@ -256,6 +271,223 @@ def find_best_blueprint(
             bp = max(bps, key=os.path.getsize)
             return bp, bkt_override or _infer_buckets_for_bp(bp)
     return None, bkt_override
+
+
+def read_blueprint_header(bp_path: str) -> dict[str, Any] | None:
+    """Read compact JSON config & metadata directly from a `SV2BPR01` `.bp` header (<0.1 ms)."""
+    try:
+        size_bytes = os.path.getsize(bp_path)
+        with open(bp_path, "rb") as f:
+            if f.read(8) != b"SV2BPR01":
+                return None
+            raw_len = f.read(4)
+            if len(raw_len) < 4:
+                return None
+            cfg_len = struct.unpack("<I", raw_len)[0]
+            cfg = json.loads(f.read(cfg_len).decode("utf-8"))
+            tail = f.read(24)
+            iterations, n_pol, n_pre = struct.unpack("<QQQ", tail) if len(tail) == 24 else (0, 0, 0)
+    except Exception:
+        return None
+
+    fn_l = os.path.basename(bp_path).lower()
+    preset = str(cfg.get("preset") or "").lower()
+    ante_bb = float(cfg.get("ante_bb") or 0.0)
+    rake_pct = float(cfg.get("rake_pct") or 0.0)
+    is_mtt = (ante_bb > 0.0) or ("mtt" in fn_l) or ("mtt" in preset)
+    is_cash = (not is_mtt) or (rake_pct > 0.0) or ("cash" in fn_l) or ("cash" in preset) or ("hu200" in preset)
+    mode = "mtt" if (is_mtt and not ("cash" in fn_l or "cash" in preset or rake_pct > 0.0)) else ("cash" if is_cash else "mtt")
+    profile = "exploit" if ("exploit" in fn_l or "soft_pool" in fn_l or "limp_station" in fn_l) else "gto"
+    return {
+        "path": os.path.abspath(bp_path),
+        "buckets_file": _infer_buckets_for_bp(bp_path),
+        "mode": mode,
+        "profile": profile,
+        "num_players": int(cfg.get("num_players") or 6),
+        "stack_bb": float(cfg.get("stack_bb") or 100.0),
+        "ante_bb": ante_bb,
+        "rake_pct": rake_pct,
+        "rake_cap_bb": float(cfg.get("rake_cap_bb") or 0.0),
+        "limp_mode": str(cfg.get("limp_mode") or "none").lower(),
+        "max_postflop_players": int(cfg.get("max_postflop_players") or 3),
+        "buckets": int(cfg.get("flop_buckets") or _bkt_count_from_name(fn_l)),
+        "preset": preset,
+        "iterations": int(iterations),
+        "file_size_gb": size_bytes / 1e9,
+    }
+
+
+class BlueprintRegistry:
+    """Multi-format, multi-stack blueprint router with a 32 GB desktop-safe LRU daemon cache.
+
+    Supports all 4 versions (`mode='cash'|'mtt'` x `profile='gto'|'exploit'`) across 2..8 players,
+    10..300bb stacks, raked/r0 cash, limped/standard pots, and 5-way postflop blueprints.
+    """
+
+    def __init__(
+        self,
+        data_dir: str = DATA_DIR,
+        turn_net_path: str | None = None,
+        max_loaded_gb: float = 20.0,
+    ):
+        self.data_dir = data_dir
+        self.turn_net_path = find_best_turn_net(turn_net_path)
+        self.max_loaded_gb = float(max_loaded_gb)
+        self._entries: list[dict[str, Any]] = []
+        self._daemons: OrderedDict[str, tuple[SolverV2Server, float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.scan()
+
+    def scan(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        if os.path.isdir(self.data_dir):
+            for fn in sorted(os.listdir(self.data_dir)):
+                if not fn.endswith(".bp") or "smoke" in fn.lower():
+                    continue
+                full = os.path.join(self.data_dir, fn)
+                if not os.path.isfile(full):
+                    continue
+                meta = read_blueprint_header(full)
+                if meta is not None:
+                    entries.append(meta)
+        with self._lock:
+            self._entries = entries
+        return entries
+
+    @property
+    def entries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._entries)
+
+    def select(
+        self,
+        mode: str = "cash",
+        profile: str = "gto",
+        num_players: int = 6,
+        stack_bb: float = 100.0,
+        rake_pct: float | None = None,
+        has_limp: bool = False,
+        multiway_players: int = 2,
+    ) -> dict[str, Any] | None:
+        """Select the strongest available `.bp` matching `(mode, profile, seats, stack, rake, limp, mw)`."""
+        want_mode = "mtt" if str(mode).lower() in ("mtt", "tournament", "tourney") else "cash"
+        want_prof = "exploit" if str(profile).lower() in ("exploit", "soft_pool", "limp_station") else "gto"
+        want_r0 = (rake_pct is not None and float(rake_pct) <= 1e-6) or want_mode == "mtt"
+
+        with self._lock:
+            cands = list(self._entries)
+        if not cands:
+            return None
+
+        def _score(e: dict[str, Any]) -> tuple:
+            prof_miss = 0 if e["profile"] == want_prof else (2 if want_prof == "gto" else 1)
+            mode_miss = 0 if e["mode"] == want_mode else 1
+            # For Cash, prefer matching unraked (r0) vs raked (5%/3bb) regime
+            e_is_r0 = e["rake_pct"] <= 1e-6
+            rake_miss = 0 if (e_is_r0 == want_r0) else 1
+            # Seat matching: exact match best; otherwise smallest seat count >= num_players (fold-prefix)
+            en = e["num_players"]
+            if en == num_players:
+                seat_pen = (0, 0)
+            elif en > num_players:
+                seat_pen = (1, en - num_players)
+            else:
+                seat_pen = (2, num_players - en)
+            # Limp match
+            if has_limp:
+                limp_pen = 0 if e["limp_mode"] == "all" else (1 if e["limp_mode"] == "sb" else 2)
+            else:
+                limp_pen = 0 if e["limp_mode"] != "all" else 1
+            # Multiway depth coverage (e.g. prefer mp>=5 when 4-5 players see the flop)
+            mw_pen = 0 if e["max_postflop_players"] >= multiway_players else (multiway_players - e["max_postflop_players"])
+            # Stack proximity in log-space (bucketed cleanly around solved grid points)
+            st_dist = abs(math.log(max(stack_bb, 5.0) / max(e["stack_bb"], 5.0)))
+            st_bucket = round(st_dist, 2)
+            return (
+                prof_miss,
+                mode_miss,
+                seat_pen,
+                limp_pen if want_prof == "exploit" or has_limp else 0,
+                rake_miss,
+                mw_pen,
+                st_bucket,
+                limp_pen,
+                -e["buckets"],
+                -e["iterations"],
+            )
+
+        best = min(cands, key=_score)
+        # Never accidentally serve an exploit blueprint when pure GTO was explicitly requested
+        if want_prof == "gto" and best["profile"] != "gto":
+            gto_only = [e for e in cands if e["profile"] == "gto"]
+            if gto_only:
+                best = min(gto_only, key=_score)
+        return best
+
+    def get_server(
+        self,
+        mode: str = "cash",
+        profile: str = "gto",
+        num_players: int = 6,
+        stack_bb: float = 100.0,
+        rake_pct: float | None = None,
+        has_limp: bool = False,
+        multiway_players: int = 2,
+    ) -> tuple[SolverV2Server, dict[str, Any] | None]:
+        """Return a running `SolverV2Server` for the best matching blueprint, evicting LRU daemons
+        whenever total resident RAM would exceed `max_loaded_gb` (safe for 32 GB desktops)."""
+        meta = self.select(
+            mode=mode,
+            profile=profile,
+            num_players=num_players,
+            stack_bb=stack_bb,
+            rake_pct=rake_pct,
+            has_limp=has_limp,
+            multiway_players=multiway_players,
+        )
+        key = meta["path"] if meta is not None else "__no_bp__"
+        need_gb = float(meta["file_size_gb"]) * 1.15 if meta is not None else 0.1
+
+        with self._lock:
+            if key in self._daemons:
+                self._daemons.move_to_end(key)
+                srv, _ = self._daemons[key]
+                return srv, meta
+
+            # Evict least-recently-used daemons until new blueprint fits cleanly inside RAM cap
+            def _loaded_gb() -> float:
+                return sum(gb for _, gb in self._daemons.values())
+
+            while self._daemons and (_loaded_gb() + need_gb > self.max_loaded_gb):
+                _, (old_srv, _) = self._daemons.popitem(last=False)
+                try:
+                    old_srv.close()
+                except Exception:
+                    pass
+
+            srv = SolverV2Server(
+                blueprint_path=meta["path"] if meta is not None else None,
+                buckets_file=meta["buckets_file"] if meta is not None else None,
+                turn_net_path=self.turn_net_path,
+            )
+            srv.start()
+            self._daemons[key] = (srv, need_gb)
+            return srv, meta
+
+    def close(self) -> None:
+        with self._lock:
+            while self._daemons:
+                _, (srv, _) = self._daemons.popitem(last=False)
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "BlueprintRegistry":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
 
 def find_best_turn_net(turn_net_path: str | None = None) -> str | None:
@@ -389,6 +621,8 @@ def train_blueprint(
     resume: str | None = None,
     snap_dir: str | None = None,
     snaps: int = 0,
+    opp_profile: str | None = None,
+    opp_mix: float | None = None,
     config: str | None = None,
     seed: int = 20261203,
     quiet: bool = False,
@@ -435,6 +669,10 @@ def train_blueprint(
         args += ["--resume", resume]
     if snap_dir and snaps > 0:
         args += ["--snap-dir", snap_dir, "--snaps", str(snaps)]
+    if opp_profile:
+        args += ["--opp-profile", opp_profile]
+    if opp_mix is not None:
+        args += ["--opp-mix", str(opp_mix)]
     if quiet:
         args.append("--quiet")
     if os.name == "nt":
@@ -463,6 +701,8 @@ def export_preflop_npz(
     buckets_file: str | None = None,
     buckets: int | None = None,
     min_prob: float = 1e-5,
+    opp_profile: str = "gto",
+    opp_mix: float | None = None,
 ) -> str:
     """Export a trained v2 blueprint's preflop tree into the exact `.npz` chart format
     loaded by `preflop_hud.gtopen.GtopenChart` (both `lines` and standard HU `spots`)."""
@@ -471,6 +711,10 @@ def export_preflop_npz(
         args += ["--buckets-file", buckets_file]
     if buckets is not None:
         args += ["--buckets", str(buckets)]
+    if opp_profile and opp_profile.lower() != "gto":
+        args += ["--opp-profile", opp_profile]
+        if opp_mix is not None:
+            args += ["--opp-mix", str(opp_mix)]
     raw = _run_json(args, stream_stderr=False)
 
     cfg = raw["config"]
@@ -552,10 +796,15 @@ def export_preflop_npz(
         else ""
     )
 
+    prof_s = "exploit" if (
+        (opp_profile and opp_profile.lower() != "gto")
+        or "exploit" in os.path.basename(bp_path).lower()
+    ) else "gto"
     meta = {
         "export_version": EXPORT_VERSION,
         "engine": "solver_v2",
         "preset": preset_s,
+        "profile": prof_s,
         "n": n,
         "stack": stack,
         "dead": dead,
@@ -578,7 +827,8 @@ def export_preflop_npz(
         b_cnt = _bkt_count_from_name(os.path.basename(bp_path))
         if b_cnt and f"{b_cnt}bkt" in os.path.basename(bp_path).lower():
             bkt_tag = f"_{b_cnt}bkt"
-        out_npz = os.path.join(DATA_DIR, f"v2_n{n}_s{stack}_d{d_str}_{preset_s}{bkt_tag}{tag}.npz")
+        prof_tag = "_exploit" if prof_s == "exploit" else ""
+        out_npz = os.path.join(DATA_DIR, f"v2_n{n}_s{stack}_d{d_str}_{preset_s}{bkt_tag}{prof_tag}{tag}.npz")
     os.makedirs(os.path.dirname(os.path.abspath(out_npz)), exist_ok=True)
     tmp = out_npz + ".tmp.npz"
     np.savez_compressed(tmp, **arrays)
@@ -1030,7 +1280,11 @@ def main(argv: list[str] | None = None) -> None:
         "lean", "medium", "desktop_deep", "rich", "3max", "server",
         "6max_cash", "8max_cash", "6max_cash_local_max",
         "6max_cash_server_max", "8max_cash_server_max",
-        "hu200_multi", "hu200_server_max",
+        "hu200_multi", "hu200_server_max", "hu_mtt_server",
+        "6max_cash_5w_server", "6max_cash_clean_5w", "6max_cash_limp_5w",
+        "8max_cash_5w_server", "8max_cash_deep_5w", "8max_cash_limp_5w",
+        "8max_mtt_5w_server", "8max_mtt_limp_5w",
+        "4max_mtt_server", "3max_mtt_server",
     )
     p_est = sub.add_parser("estimate", help="Dry-run betting tree size and RAM budget")
     p_est.add_argument("--preset", default="lean", choices=PRESETS)
@@ -1071,6 +1325,8 @@ def main(argv: list[str] | None = None) -> None:
     p_tr.add_argument("--resume")
     p_tr.add_argument("--snap-dir")
     p_tr.add_argument("--snaps", type=int, default=0)
+    p_tr.add_argument("--opp-profile", choices=("gto", "soft_pool", "limp_station"))
+    p_tr.add_argument("--opp-mix", type=float)
     p_tr.add_argument("--config")
     p_tr.add_argument("--out")
 
@@ -1079,6 +1335,8 @@ def main(argv: list[str] | None = None) -> None:
     p_exp.add_argument("--buckets-file")
     p_exp.add_argument("--buckets", type=int)
     p_exp.add_argument("--min-prob", type=float, default=1e-5)
+    p_exp.add_argument("--opp-profile", choices=("gto", "soft_pool", "limp_station"), default="gto")
+    p_exp.add_argument("--opp-mix", type=float)
     p_exp.add_argument("--out")
 
     p_mat = sub.add_parser("match", help="Run duplicate-deal multi-way bb/100 match arena")
@@ -1112,11 +1370,12 @@ def main(argv: list[str] | None = None) -> None:
             rake_cap=a.rake_cap, limp=a.limp, max_postflop=a.max_postflop,
             max_3bet_postflop=a.max_3bet_postflop, threads=a.threads, batch=a.batch,
             discount_every=a.discount_every, prune_warmup=a.prune_warmup, ckpt=a.ckpt,
-            ckpt_every=a.ckpt_every, resume=a.resume, snap_dir=a.snap_dir, snaps=a.snaps, config=a.config,
+            ckpt_every=a.ckpt_every, resume=a.resume, snap_dir=a.snap_dir, snaps=a.snaps,
+            opp_profile=a.opp_profile, opp_mix=a.opp_mix, config=a.config,
         )
         print(json.dumps(r, indent=2))
     elif a.cmd == "export-charts":
-        print(export_preflop_npz(a.blueprint, a.out, a.buckets_file, a.buckets, a.min_prob))
+        print(export_preflop_npz(a.blueprint, a.out, a.buckets_file, a.buckets, a.min_prob, a.opp_profile, a.opp_mix))
     elif a.cmd == "match":
         print(json.dumps(run_match(a.blueprint, a.buckets_file, a.buckets, a.deals, a.agents, a.threads), indent=2))
     elif a.cmd == "write-config":
