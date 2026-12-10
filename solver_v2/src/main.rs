@@ -215,6 +215,8 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
 
     let mut params = TrainParams::default();
     if let Some(v) = get_arg(args, "--iters").and_then(|s| s.parse().ok()) { params.iterations = v; }
+    if let Some(v) = get_arg(args, "--target-iters").and_then(|s| s.parse().ok()) { params.target_total_iters = Some(v); }
+    if has_flag(args, "--no-final-ckpt") { params.skip_final_ckpt = true; }
     if let Some(v) = get_arg(args, "--threads").and_then(|s| s.parse().ok()) { params.num_threads = v; }
     if let Some(v) = get_arg(args, "--seed").and_then(|s| s.parse().ok()) { params.seed = v; }
     if let Some(v) = get_arg(args, "--batch").and_then(|s| s.parse().ok()) { params.batch_size = v; }
@@ -237,8 +239,10 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
     let verbose = !has_flag(args, "--quiet");
     let rep = train(&bp, &params, verbose);
 
-    if let Some(ref ckpt) = params.checkpoint_path {
-        bp.save_checkpoint(ckpt).map_err(|e| e.to_string())?;
+    if !params.skip_final_ckpt {
+        if let Some(ref ckpt) = params.checkpoint_path {
+            bp.save_checkpoint(ckpt).map_err(|e| e.to_string())?;
+        }
     }
 
     if let Some(out_bp) = get_arg(args, "--out") {

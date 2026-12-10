@@ -31,6 +31,8 @@
 
 set -euo pipefail
 
+export SOLVER_V2_CPU_ONLY=1
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -51,7 +53,16 @@ mkdir -p "$DATA_DIR" "$SNAP_ROOT" "$LOG_DIR"
 BIN="$ROOT_DIR/solver_v2/target/release/solver_v2"
 
 build_native_binary() {
-    echo "[suite] Building solver_v2 with target-cpu=native (AVX2/AVX-512)..."
+    local cpu_model="unknown"
+    local has_avx512="no"
+    if [[ -r /proc/cpuinfo ]]; then
+        cpu_model="$(awk -F': ' '/model name/ {print $2; exit}' /proc/cpuinfo || echo unknown)"
+        if grep -qm1 'avx512f' /proc/cpuinfo; then
+            has_avx512="yes"
+        fi
+    fi
+    echo "[suite] Host CPU: ${cpu_model} | AVX-512F=${has_avx512} | threads=${THREADS}"
+    echo "[suite] Building solver_v2 with target-cpu=native (Zen 5 AVX-512F / AVX2+FMA)..."
     RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path "$ROOT_DIR/solver_v2/Cargo.toml"
     echo "[suite] Binary ready: $BIN"
 }
@@ -200,12 +211,32 @@ train_bp() {
         opp_args=(--opp-profile "$opp_prof" --opp-mix "$run_mix")
     fi
 
-    local ckpt_every=$((iters / 10))
-    if [[ "$ckpt_every" -lt 100000000 ]]; then
-        ckpt_every=100000000
+    # Adaptive batch, DCFR discount cadence (~250 steps/run), prune warmup, and 20% checkpoints:
+    # avoids 15,000x 60 GB RAM discount scans and 37x 60 GB SSD checkpoint writes on 15B-deal jobs!
+    local batch_sz=500000
+    if [[ "$iters" -gt 6000000000 ]]; then
+        batch_sz=5000000
+    elif [[ "$iters" -gt 2000000000 ]]; then
+        batch_sz=2000000
     fi
-    if [[ "$ckpt_every" -gt 400000000 ]]; then
-        ckpt_every=400000000
+
+    local discount_every=$((iters / 250))
+    if [[ "$discount_every" -lt 1000000 ]]; then
+        discount_every=1000000
+    fi
+    # Snap discount_every up to a clean multiple of batch_sz
+    discount_every=$(( ((discount_every + batch_sz - 1) / batch_sz) * batch_sz ))
+
+    local prune_warmup=$((iters / 100))
+    if [[ "$prune_warmup" -lt 5000000 ]]; then
+        prune_warmup=5000000
+    elif [[ "$prune_warmup" -gt 50000000 ]]; then
+        prune_warmup=50000000
+    fi
+
+    local ckpt_every=$((iters / 5))
+    if [[ "$ckpt_every" -lt 250000000 ]]; then
+        ckpt_every=250000000
     fi
 
     local numa_cmd=()
@@ -214,18 +245,21 @@ train_bp() {
         numa_cmd=(${NUMA_PREFIX})
     fi
 
+    echo "[suite] Schedule: target_iters=${iters} batch=${batch_sz} discount_every=${discount_every} prune_warmup=${prune_warmup} ckpt_every=${ckpt_every} (no-final-ckpt)"
+
     "${numa_cmd[@]}" "$BIN" train \
         --preset "$preset" \
         --stack "$stack" \
         --buckets "$bkt_count" \
         --buckets-file "$bkt_path" \
-        --iters "$iters" \
+        --target-iters "$iters" \
         --threads "$run_threads" \
-        --batch 500000 \
-        --discount-every 1000000 \
-        --prune-warmup 5000000 \
+        --batch "$batch_sz" \
+        --discount-every "$discount_every" \
+        --prune-warmup "$prune_warmup" \
         --ckpt "$ckpt_path" \
         --ckpt-every "$ckpt_every" \
+        --no-final-ckpt \
         --snap-dir "$snap_dir" \
         --snaps "$run_snaps" \
         "${opp_args[@]}" \

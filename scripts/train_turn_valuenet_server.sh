@@ -20,6 +20,9 @@
 
 set -euo pipefail
 
+# Guarantee 256-thread CPU scaling without contending on any stray CUDA context.
+export SOLVER_V2_CPU_ONLY=1
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -30,15 +33,17 @@ SHARD_DIR="${SHARD_DIR:-$DATA_DIR/turn_pbs_server_shards}"
 mkdir -p "$DATA_DIR" "$SHARD_DIR"
 
 # `gen-turn-data` & `gen-rebel-turn-data` scale linearly to all 256 threads; `train-turn-net`
-# mini-batch GEMM/LayerNorm sync is fastest on <= 64 threads (single socket / low sync overhead).
-TRAIN_THREADS="$THREADS"
-if [[ "$TRAIN_THREADS" -gt 64 ]]; then
-    TRAIN_THREADS=64
+# mini-batch GEMM/LayerNorm sync is fastest on <= 64 physical cores (override via TRAIN_THREADS).
+if [[ -z "${TRAIN_THREADS:-}" ]]; then
+    TRAIN_THREADS="$THREADS"
+    if [[ "$TRAIN_THREADS" -gt 64 ]]; then
+        TRAIN_THREADS=64
+    fi
 fi
 
 BIN="$ROOT_DIR/solver_v2/target/release/solver_v2"
 
-echo "[turn_net_server] Building solver_v2 with target-cpu=native (AVX2/AVX-512)..."
+echo "[turn_net_server] Building solver_v2 with target-cpu=native (Zen 5 AVX-512F / AVX2+FMA)..."
 RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path "$ROOT_DIR/solver_v2/Cargo.toml"
 
 REBEL_R2_SHARDS=0

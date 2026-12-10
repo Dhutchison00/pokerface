@@ -17,7 +17,7 @@
 //!      ID in one atomic word (zero mutexes, zero hash-collision false hits).
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1194,46 +1194,47 @@ impl CardAbstraction {
     }
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let mut w = BufWriter::new(File::create(path)?);
-        if self.version >= 2 {
-            w.write_all(BUCKETS_MAGIC_V2)?;
-            w.write_all(&(self.flop_buckets as u32).to_le_bytes())?;
-            w.write_all(&(self.turn_buckets as u32).to_le_bytes())?;
-            w.write_all(&(self.river_buckets as u32).to_le_bytes())?;
-            w.write_all(&(FEAT_DIM_V2 as u32).to_le_bytes())?;
-            w.write_all(&(RIVER_FEAT_DIM_V2 as u32).to_le_bytes())?;
-            for c in &self.flop_centroids_v2 {
-                for &x in c {
-                    w.write_all(&x.to_le_bytes())?;
+        crate::blueprint::write_file_atomic(path, 1 << 16, |w| {
+            if self.version >= 2 {
+                w.write_all(BUCKETS_MAGIC_V2)?;
+                w.write_all(&(self.flop_buckets as u32).to_le_bytes())?;
+                w.write_all(&(self.turn_buckets as u32).to_le_bytes())?;
+                w.write_all(&(self.river_buckets as u32).to_le_bytes())?;
+                w.write_all(&(FEAT_DIM_V2 as u32).to_le_bytes())?;
+                w.write_all(&(RIVER_FEAT_DIM_V2 as u32).to_le_bytes())?;
+                for c in &self.flop_centroids_v2 {
+                    for &x in c {
+                        w.write_all(&x.to_le_bytes())?;
+                    }
+                }
+                for c in &self.turn_centroids_v2 {
+                    for &x in c {
+                        w.write_all(&x.to_le_bytes())?;
+                    }
+                }
+                for c in &self.river_centroids_v2 {
+                    for &x in c {
+                        w.write_all(&x.to_le_bytes())?;
+                    }
+                }
+            } else {
+                w.write_all(BUCKETS_MAGIC_V1)?;
+                w.write_all(&(self.flop_buckets as u32).to_le_bytes())?;
+                w.write_all(&(self.turn_buckets as u32).to_le_bytes())?;
+                w.write_all(&(self.river_buckets as u32).to_le_bytes())?;
+                for c in &self.flop_centroids_v1 {
+                    for &x in c {
+                        w.write_all(&x.to_le_bytes())?;
+                    }
+                }
+                for c in &self.turn_centroids_v1 {
+                    for &x in c {
+                        w.write_all(&x.to_le_bytes())?;
+                    }
                 }
             }
-            for c in &self.turn_centroids_v2 {
-                for &x in c {
-                    w.write_all(&x.to_le_bytes())?;
-                }
-            }
-            for c in &self.river_centroids_v2 {
-                for &x in c {
-                    w.write_all(&x.to_le_bytes())?;
-                }
-            }
-        } else {
-            w.write_all(BUCKETS_MAGIC_V1)?;
-            w.write_all(&(self.flop_buckets as u32).to_le_bytes())?;
-            w.write_all(&(self.turn_buckets as u32).to_le_bytes())?;
-            w.write_all(&(self.river_buckets as u32).to_le_bytes())?;
-            for c in &self.flop_centroids_v1 {
-                for &x in c {
-                    w.write_all(&x.to_le_bytes())?;
-                }
-            }
-            for c in &self.turn_centroids_v1 {
-                for &x in c {
-                    w.write_all(&x.to_le_bytes())?;
-                }
-            }
-        }
-        w.flush()
+            Ok(())
+        })
     }
 
     pub fn load<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {

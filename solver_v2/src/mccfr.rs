@@ -236,6 +236,12 @@ pub struct TrainParams {
     /// Optional snapshot prefix; if set, writes `.bp` snapshots in the second half of training.
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_count: usize,
+    /// Optional total target iteration count (`--target-iters`). When set, `--resume` finishes
+    /// cleanly at `target_total_iters` instead of adding `iterations` on top of `bp.iterations`,
+    /// and preserves already-saved `snap_NNN.bp` files from the second half of `0..target_total_iters`.
+    pub target_total_iters: Option<u64>,
+    /// Skip writing a final checkpoint right before exporting `--out` (saves a redundant 60 GB write).
+    pub skip_final_ckpt: bool,
     /// Optional opponent population profile for Restricted Nash Response (`--profile exploit`).
     pub opp_profile: OpponentProfile,
     /// Probability `[0, 1]` that a non-traversing opponent acts according to `opp_profile` instead of Nash.
@@ -259,6 +265,8 @@ impl Default for TrainParams {
             checkpoint_interval: 250_000,
             snapshot_dir: None,
             snapshot_count: 0,
+            target_total_iters: None,
+            skip_final_ckpt: false,
             opp_profile: OpponentProfile::Gto,
             opp_mix: 0.0,
         }
@@ -581,24 +589,55 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
     init_tables();
     let t0 = Instant::now();
     let start_iter = bp.iterations.load(Ordering::Relaxed);
-    let target_iter = start_iter + params.iterations;
+    let target_iter = match params.target_total_iters {
+        Some(tot) => tot.max(start_iter),
+        None => start_iter + params.iterations,
+    };
     let nt = params.num_threads.max(1);
     let n_players = bp.tree.config.num_players;
 
-    let mut next_discount = start_iter + params.discount_interval.max(1);
-    let mut next_ckpt = start_iter + params.checkpoint_interval.max(1);
+    let disc_int = params.discount_interval.max(1);
+    let ckpt_int = params.checkpoint_interval.max(1);
+    let mut next_discount = if params.target_total_iters.is_some() {
+        ((start_iter / disc_int) + 1) * disc_int
+    } else {
+        start_iter + disc_int
+    };
+    let mut next_ckpt = if params.target_total_iters.is_some() {
+        ((start_iter / ckpt_int) + 1) * ckpt_int
+    } else {
+        start_iter + ckpt_int
+    };
 
     // Schedule snapshot iterations evenly in the second half of training.
+    // When `target_total_iters` is set (resume-safe mode), anchor the schedule to `0..target_iter`
+    // and reuse any already-written `snap_NNN.bp` files present in `snapshot_dir`.
     let mut snap_iters = Vec::new();
-    if params.snapshot_dir.is_some() && params.snapshot_count > 0 {
-        let half = start_iter + params.iterations / 2;
-        let span = (target_iter - half).max(1);
-        for k in 1..=params.snapshot_count {
-            snap_iters.push(half + (span * k as u64) / (params.snapshot_count as u64));
+    let mut snapshots_saved = Vec::new();
+    let mut snap_idx = 0usize;
+    if let Some(ref sdir) = params.snapshot_dir {
+        if params.snapshot_count > 0 {
+            let (half, span) = if params.target_total_iters.is_some() {
+                let h = target_iter / 2;
+                (h, (target_iter - h).max(1))
+            } else {
+                let h = start_iter + params.iterations / 2;
+                (h, (target_iter - h).max(1))
+            };
+            for k in 1..=params.snapshot_count {
+                snap_iters.push(half + (span * k as u64) / (params.snapshot_count as u64));
+            }
+            if params.target_total_iters.is_some() && start_iter > 0 {
+                while snap_idx < snap_iters.len() && snap_iters[snap_idx] <= start_iter {
+                    let existing = sdir.join(format!("snap_{:03}.bp", snap_idx));
+                    if existing.is_file() {
+                        snapshots_saved.push(existing);
+                    }
+                    snap_idx += 1;
+                }
+            }
         }
     }
-    let mut snap_idx = 0usize;
-    let mut snapshots_saved = Vec::new();
     let preflop_str = preflop_strength_table();
     let opp_profile = params.opp_profile;
     let opp_mix = params.opp_mix.clamp(0.0, 1.0);
@@ -633,7 +672,10 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
         let this_batch = rem.min(params.batch_size.max(1));
         let per_thread = (this_batch + nt as u64 - 1) / nt as u64;
         let batch_base = done;
-        let bseed = params.seed ^ (batch_num.wrapping_mul(0x9e3779b97f4a7c15));
+        // Mix `done` into the batch seed so resumed runs never replay earlier RNG sequences!
+        let bseed = params.seed
+            ^ done.wrapping_mul(0x9e3779b97f4a7c15)
+            ^ batch_num.wrapping_mul(0xbf58476d1ce4e5b9);
 
         std::thread::scope(|s| {
             for tid in 0..nt {
@@ -683,10 +725,14 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
 
         if let Some(ref ckpt) = params.checkpoint_path {
             if done >= next_ckpt {
-                if let Err(e) = bp.save_checkpoint(ckpt) {
-                    eprintln!("[solver_v2] checkpoint save warning: {}", e);
+                if !params.skip_final_ckpt || done < target_iter {
+                    if let Err(e) = bp.save_checkpoint(ckpt) {
+                        eprintln!("[solver_v2] checkpoint save warning: {}", e);
+                    }
                 }
-                next_ckpt += params.checkpoint_interval.max(1);
+                while next_ckpt <= done {
+                    next_ckpt += ckpt_int;
+                }
             }
         }
 
@@ -713,11 +759,16 @@ pub fn train(bp: &TrainingBlueprint, params: &TrainParams, verbose: bool) -> Tra
             let na = num_actions as usize;
             bp.regret_matching(data_offset as usize + 0 * na, na, &mut aa); // AA = 0
             bp.regret_matching(data_offset as usize + 162 * na, na, &mut t72); // 72o
+            let pct = if params.target_total_iters.is_some() {
+                100.0 * done as f64 / target_iter.max(1) as f64
+            } else {
+                100.0 * (done - start_iter) as f64 / params.iterations.max(1) as f64
+            };
             eprintln!(
                 "  iter {:>9}/{} ({:5.1}%) | {:>7.0} deals/s | {:.1}s | root fold: AA={:.2} 72o={:.2}",
                 done,
                 target_iter,
-                100.0 * (done - start_iter) as f64 / params.iterations.max(1) as f64,
+                pct,
                 ips,
                 dt,
                 aa[0],
@@ -817,5 +868,76 @@ mod tests {
         }
         let mtt100 = SolverConfig::preset("8max_mtt_5w_server", 8, 100.0).unwrap();
         assert_eq!(mtt100.flop_buckets, 300);
+    }
+
+    #[test]
+    fn test_resume_target_iters_and_atomic_snapshots() {
+        use crate::abstraction::CardAbstraction;
+        use crate::blueprint::InferenceBlueprint;
+
+        let dir = std::env::temp_dir().join(format!("sv2_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt = dir.join("run.ckpt");
+        let sdir = dir.join("snaps");
+        let out_bp = dir.join("final.bp");
+
+        let mut cfg = SolverConfig::preset("hu200_multi", 2, 40.0).unwrap();
+        cfg.flop_buckets = 10;
+        cfg.turn_buckets = 10;
+        cfg.river_buckets = 10;
+        let abs = CardAbstraction::fast_default(10, 10, 10);
+
+        // Phase 1: run 0 -> 150 out of target 200 (saves checkpoint + 2nd-half snapshots at 125 & 150).
+        let bp1 = TrainingBlueprint::new(cfg.clone(), abs);
+        let p1 = TrainParams {
+            iterations: 150,
+            target_total_iters: Some(150),
+            num_threads: 2,
+            batch_size: 25,
+            discount_interval: 50,
+            prune_warmup: 1000,
+            checkpoint_path: Some(ckpt.clone()),
+            checkpoint_interval: 75,
+            snapshot_dir: Some(sdir.clone()),
+            snapshot_count: 4,
+            skip_final_ckpt: false,
+            ..TrainParams::default()
+        };
+        let r1 = train(&bp1, &p1, false);
+        assert_eq!(r1.total_iterations, 150);
+        bp1.save_checkpoint(&ckpt).unwrap();
+
+        // Phase 2: resume toward total target 200 (must run ONLY 50 more deals, NOT 200 more!).
+        let abs2 = CardAbstraction::fast_default(10, 10, 10);
+        let bp2 = TrainingBlueprint::load_checkpoint(&ckpt, abs2).unwrap();
+        let p2 = TrainParams {
+            iterations: 200,
+            target_total_iters: Some(200),
+            num_threads: 2,
+            batch_size: 25,
+            discount_interval: 50,
+            prune_warmup: 1000,
+            checkpoint_path: Some(ckpt.clone()),
+            checkpoint_interval: 100,
+            snapshot_dir: Some(sdir.clone()),
+            snapshot_count: 4,
+            skip_final_ckpt: true,
+            ..TrainParams::default()
+        };
+        let r2 = train(&bp2, &p2, false);
+        assert_eq!(r2.total_iterations, 200, "resumed run must stop at exact target_total_iters=200");
+        assert!(r2.snapshots_saved.len() >= 2, "resumed run must preserve/produce snapshots");
+
+        InferenceBlueprint::average_snapshots_streaming(&r2.snapshots_saved, out_bp.clone()).unwrap();
+        let loaded = InferenceBlueprint::load(&out_bp, CardAbstraction::fast_default(10, 10, 10)).unwrap();
+        assert_eq!(loaded.iterations, 200);
+
+        // Verify zero leftover `.tmp.*` files remain after atomic writes.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "unexpected leftover temp file: {}", name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

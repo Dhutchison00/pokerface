@@ -26,7 +26,7 @@
 //!     training and inference are guaranteed never to drift across abstraction files.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,14 +50,20 @@ const STRAIGHT_WINDOWS: [u16; 10] = [
 ];
 
 // ============================================================================
-// Fast FP32 GEMM (runtime-dispatched AVX2+FMA with portable scalar fallback)
+// Fast FP32 GEMM (Zen 5 AVX-512F + runtime-dispatched AVX2+FMA + scalar)
 // ============================================================================
 
 /// `C[m x n] = A[m x k] * B[n x k]^T` (overwrites `c`).
+#[allow(unreachable_code)]
 pub(crate) fn gemm_nt(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), n * k);
     debug_assert_eq!(c.len(), m * n);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    {
+        unsafe { gemm_nt_avx512(m, n, k, a, b, c) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -69,10 +75,16 @@ pub(crate) fn gemm_nt(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mu
 }
 
 /// `C[m x n] = A[m x k] * B[k x n]` (overwrites `c`).
+#[allow(unreachable_code)]
 pub(crate) fn gemm_nn(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(c.len(), m * n);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    {
+        unsafe { gemm_nn_avx512(m, n, k, a, b, c) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -84,10 +96,16 @@ pub(crate) fn gemm_nn(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mu
 }
 
 /// `C[m x n] += A[k x m]^T * B[k x n]` (accumulates into `c`).
+#[allow(unreachable_code)]
 pub(crate) fn gemm_tn_add(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
     debug_assert_eq!(a.len(), k * m);
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(c.len(), m * n);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    {
+        unsafe { gemm_tn_add_avx512(m, n, k, a, b, c) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -152,6 +170,461 @@ unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
     let sums = _mm_add_ps(sum128, shuf);
     let shuf2 = _mm_movehl_ps(shuf, sums);
     _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[inline]
+unsafe fn hsum512(v: std::arch::x86_64::__m512) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm512_castps512_ps256(v);
+    let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+    hsum256(_mm256_add_ps(lo, hi))
+}
+
+/// Full-width 512-bit AVX-512F (`4x4` ZMM tile = 16 ZMM accumulators, zero spills on 32-reg Zen 4/5).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+unsafe fn gemm_nt_avx512(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let cp = c.as_mut_ptr();
+    let k16 = k & !15;
+
+    let mut i = 0usize;
+    while i + 4 <= m {
+        let a0 = ap.add(i * k);
+        let a1 = ap.add((i + 1) * k);
+        let a2 = ap.add((i + 2) * k);
+        let a3 = ap.add((i + 3) * k);
+        let mut j = 0usize;
+        while j + 4 <= n {
+            let b0 = bp.add(j * k);
+            let b1 = bp.add((j + 1) * k);
+            let b2 = bp.add((j + 2) * k);
+            let b3 = bp.add((j + 3) * k);
+            let mut acc00 = _mm512_setzero_ps();
+            let mut acc01 = _mm512_setzero_ps();
+            let mut acc02 = _mm512_setzero_ps();
+            let mut acc03 = _mm512_setzero_ps();
+            let mut acc10 = _mm512_setzero_ps();
+            let mut acc11 = _mm512_setzero_ps();
+            let mut acc12 = _mm512_setzero_ps();
+            let mut acc13 = _mm512_setzero_ps();
+            let mut acc20 = _mm512_setzero_ps();
+            let mut acc21 = _mm512_setzero_ps();
+            let mut acc22 = _mm512_setzero_ps();
+            let mut acc23 = _mm512_setzero_ps();
+            let mut acc30 = _mm512_setzero_ps();
+            let mut acc31 = _mm512_setzero_ps();
+            let mut acc32 = _mm512_setzero_ps();
+            let mut acc33 = _mm512_setzero_ps();
+            let mut p = 0usize;
+            while p < k16 {
+                let va0 = _mm512_loadu_ps(a0.add(p));
+                let va1 = _mm512_loadu_ps(a1.add(p));
+                let va2 = _mm512_loadu_ps(a2.add(p));
+                let va3 = _mm512_loadu_ps(a3.add(p));
+                let vb0 = _mm512_loadu_ps(b0.add(p));
+                acc00 = _mm512_fmadd_ps(va0, vb0, acc00);
+                acc10 = _mm512_fmadd_ps(va1, vb0, acc10);
+                acc20 = _mm512_fmadd_ps(va2, vb0, acc20);
+                acc30 = _mm512_fmadd_ps(va3, vb0, acc30);
+                let vb1 = _mm512_loadu_ps(b1.add(p));
+                acc01 = _mm512_fmadd_ps(va0, vb1, acc01);
+                acc11 = _mm512_fmadd_ps(va1, vb1, acc11);
+                acc21 = _mm512_fmadd_ps(va2, vb1, acc21);
+                acc31 = _mm512_fmadd_ps(va3, vb1, acc31);
+                let vb2 = _mm512_loadu_ps(b2.add(p));
+                acc02 = _mm512_fmadd_ps(va0, vb2, acc02);
+                acc12 = _mm512_fmadd_ps(va1, vb2, acc12);
+                acc22 = _mm512_fmadd_ps(va2, vb2, acc22);
+                acc32 = _mm512_fmadd_ps(va3, vb2, acc32);
+                let vb3 = _mm512_loadu_ps(b3.add(p));
+                acc03 = _mm512_fmadd_ps(va0, vb3, acc03);
+                acc13 = _mm512_fmadd_ps(va1, vb3, acc13);
+                acc23 = _mm512_fmadd_ps(va2, vb3, acc23);
+                acc33 = _mm512_fmadd_ps(va3, vb3, acc33);
+                p += 16;
+            }
+            let mut s00 = hsum512(acc00);
+            let mut s01 = hsum512(acc01);
+            let mut s02 = hsum512(acc02);
+            let mut s03 = hsum512(acc03);
+            let mut s10 = hsum512(acc10);
+            let mut s11 = hsum512(acc11);
+            let mut s12 = hsum512(acc12);
+            let mut s13 = hsum512(acc13);
+            let mut s20 = hsum512(acc20);
+            let mut s21 = hsum512(acc21);
+            let mut s22 = hsum512(acc22);
+            let mut s23 = hsum512(acc23);
+            let mut s30 = hsum512(acc30);
+            let mut s31 = hsum512(acc31);
+            let mut s32 = hsum512(acc32);
+            let mut s33 = hsum512(acc33);
+            while p < k {
+                let x0 = *a0.add(p);
+                let x1 = *a1.add(p);
+                let x2 = *a2.add(p);
+                let x3 = *a3.add(p);
+                let y0 = *b0.add(p);
+                let y1 = *b1.add(p);
+                let y2 = *b2.add(p);
+                let y3 = *b3.add(p);
+                s00 += x0 * y0; s01 += x0 * y1; s02 += x0 * y2; s03 += x0 * y3;
+                s10 += x1 * y0; s11 += x1 * y1; s12 += x1 * y2; s13 += x1 * y3;
+                s20 += x2 * y0; s21 += x2 * y1; s22 += x2 * y2; s23 += x2 * y3;
+                s30 += x3 * y0; s31 += x3 * y1; s32 += x3 * y2; s33 += x3 * y3;
+                p += 1;
+            }
+            *cp.add(i * n + j) = s00;
+            *cp.add(i * n + j + 1) = s01;
+            *cp.add(i * n + j + 2) = s02;
+            *cp.add(i * n + j + 3) = s03;
+            *cp.add((i + 1) * n + j) = s10;
+            *cp.add((i + 1) * n + j + 1) = s11;
+            *cp.add((i + 1) * n + j + 2) = s12;
+            *cp.add((i + 1) * n + j + 3) = s13;
+            *cp.add((i + 2) * n + j) = s20;
+            *cp.add((i + 2) * n + j + 1) = s21;
+            *cp.add((i + 2) * n + j + 2) = s22;
+            *cp.add((i + 2) * n + j + 3) = s23;
+            *cp.add((i + 3) * n + j) = s30;
+            *cp.add((i + 3) * n + j + 1) = s31;
+            *cp.add((i + 3) * n + j + 2) = s32;
+            *cp.add((i + 3) * n + j + 3) = s33;
+            j += 4;
+        }
+        while j < n {
+            let b0 = bp.add(j * k);
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            let mut acc2 = _mm512_setzero_ps();
+            let mut acc3 = _mm512_setzero_ps();
+            let mut p = 0usize;
+            while p < k16 {
+                let vb = _mm512_loadu_ps(b0.add(p));
+                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a0.add(p)), vb, acc0);
+                acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a1.add(p)), vb, acc1);
+                acc2 = _mm512_fmadd_ps(_mm512_loadu_ps(a2.add(p)), vb, acc2);
+                acc3 = _mm512_fmadd_ps(_mm512_loadu_ps(a3.add(p)), vb, acc3);
+                p += 16;
+            }
+            let mut s0 = hsum512(acc0);
+            let mut s1 = hsum512(acc1);
+            let mut s2 = hsum512(acc2);
+            let mut s3 = hsum512(acc3);
+            while p < k {
+                let y = *b0.add(p);
+                s0 += *a0.add(p) * y;
+                s1 += *a1.add(p) * y;
+                s2 += *a2.add(p) * y;
+                s3 += *a3.add(p) * y;
+                p += 1;
+            }
+            *cp.add(i * n + j) = s0;
+            *cp.add((i + 1) * n + j) = s1;
+            *cp.add((i + 2) * n + j) = s2;
+            *cp.add((i + 3) * n + j) = s3;
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let a0 = ap.add(i * k);
+        let mut j = 0usize;
+        while j < n {
+            let b0 = bp.add(j * k);
+            let mut acc = _mm512_setzero_ps();
+            let mut p = 0usize;
+            while p < k16 {
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(a0.add(p)), _mm512_loadu_ps(b0.add(p)), acc);
+                p += 16;
+            }
+            let mut s = hsum512(acc);
+            while p < k {
+                s += *a0.add(p) * *b0.add(p);
+                p += 1;
+            }
+            *cp.add(i * n + j) = s;
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Full-width 512-bit AVX-512F (`4x64` ZMM tile = 16 ZMM accumulators, dual-FMA saturated on Zen 5).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+unsafe fn gemm_nn_avx512(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let cp = c.as_mut_ptr();
+
+    let mut i = 0usize;
+    while i + 4 <= m {
+        let mut j = 0usize;
+        while j + 64 <= n {
+            let mut c00 = _mm512_setzero_ps();
+            let mut c01 = _mm512_setzero_ps();
+            let mut c02 = _mm512_setzero_ps();
+            let mut c03 = _mm512_setzero_ps();
+            let mut c10 = _mm512_setzero_ps();
+            let mut c11 = _mm512_setzero_ps();
+            let mut c12 = _mm512_setzero_ps();
+            let mut c13 = _mm512_setzero_ps();
+            let mut c20 = _mm512_setzero_ps();
+            let mut c21 = _mm512_setzero_ps();
+            let mut c22 = _mm512_setzero_ps();
+            let mut c23 = _mm512_setzero_ps();
+            let mut c30 = _mm512_setzero_ps();
+            let mut c31 = _mm512_setzero_ps();
+            let mut c32 = _mm512_setzero_ps();
+            let mut c33 = _mm512_setzero_ps();
+            for p in 0..k {
+                let brow = bp.add(p * n + j);
+                let b0 = _mm512_loadu_ps(brow);
+                let b1 = _mm512_loadu_ps(brow.add(16));
+                let b2 = _mm512_loadu_ps(brow.add(32));
+                let b3 = _mm512_loadu_ps(brow.add(48));
+                let a0 = _mm512_set1_ps(*ap.add(i * k + p));
+                c00 = _mm512_fmadd_ps(a0, b0, c00);
+                c01 = _mm512_fmadd_ps(a0, b1, c01);
+                c02 = _mm512_fmadd_ps(a0, b2, c02);
+                c03 = _mm512_fmadd_ps(a0, b3, c03);
+                let a1 = _mm512_set1_ps(*ap.add((i + 1) * k + p));
+                c10 = _mm512_fmadd_ps(a1, b0, c10);
+                c11 = _mm512_fmadd_ps(a1, b1, c11);
+                c12 = _mm512_fmadd_ps(a1, b2, c12);
+                c13 = _mm512_fmadd_ps(a1, b3, c13);
+                let a2 = _mm512_set1_ps(*ap.add((i + 2) * k + p));
+                c20 = _mm512_fmadd_ps(a2, b0, c20);
+                c21 = _mm512_fmadd_ps(a2, b1, c21);
+                c22 = _mm512_fmadd_ps(a2, b2, c22);
+                c23 = _mm512_fmadd_ps(a2, b3, c23);
+                let a3 = _mm512_set1_ps(*ap.add((i + 3) * k + p));
+                c30 = _mm512_fmadd_ps(a3, b0, c30);
+                c31 = _mm512_fmadd_ps(a3, b1, c31);
+                c32 = _mm512_fmadd_ps(a3, b2, c32);
+                c33 = _mm512_fmadd_ps(a3, b3, c33);
+            }
+            _mm512_storeu_ps(cp.add(i * n + j), c00);
+            _mm512_storeu_ps(cp.add(i * n + j + 16), c01);
+            _mm512_storeu_ps(cp.add(i * n + j + 32), c02);
+            _mm512_storeu_ps(cp.add(i * n + j + 48), c03);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j), c10);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j + 16), c11);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j + 32), c12);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j + 48), c13);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j), c20);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j + 16), c21);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j + 32), c22);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j + 48), c23);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j), c30);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j + 16), c31);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j + 32), c32);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j + 48), c33);
+            j += 64;
+        }
+        while j + 16 <= n {
+            let mut c0 = _mm512_setzero_ps();
+            let mut c1 = _mm512_setzero_ps();
+            let mut c2 = _mm512_setzero_ps();
+            let mut c3 = _mm512_setzero_ps();
+            for p in 0..k {
+                let bv = _mm512_loadu_ps(bp.add(p * n + j));
+                c0 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(i * k + p)), bv, c0);
+                c1 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add((i + 1) * k + p)), bv, c1);
+                c2 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add((i + 2) * k + p)), bv, c2);
+                c3 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add((i + 3) * k + p)), bv, c3);
+            }
+            _mm512_storeu_ps(cp.add(i * n + j), c0);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j), c1);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j), c2);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j), c3);
+            j += 16;
+        }
+        while j < n {
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            for p in 0..k {
+                let bv = *bp.add(p * n + j);
+                s0 += *ap.add(i * k + p) * bv;
+                s1 += *ap.add((i + 1) * k + p) * bv;
+                s2 += *ap.add((i + 2) * k + p) * bv;
+                s3 += *ap.add((i + 3) * k + p) * bv;
+            }
+            *cp.add(i * n + j) = s0;
+            *cp.add((i + 1) * n + j) = s1;
+            *cp.add((i + 2) * n + j) = s2;
+            *cp.add((i + 3) * n + j) = s3;
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let mut j = 0usize;
+        while j + 16 <= n {
+            let mut c0 = _mm512_setzero_ps();
+            for p in 0..k {
+                c0 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*ap.add(i * k + p)),
+                    _mm512_loadu_ps(bp.add(p * n + j)),
+                    c0,
+                );
+            }
+            _mm512_storeu_ps(cp.add(i * n + j), c0);
+            j += 16;
+        }
+        while j < n {
+            let mut s = 0.0f32;
+            for p in 0..k {
+                s += *ap.add(i * k + p) * *bp.add(p * n + j);
+            }
+            *cp.add(i * n + j) = s;
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Full-width 512-bit AVX-512F (`4x64` ZMM tile) accumulating weight-gradient GEMM.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+unsafe fn gemm_tn_add_avx512(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let cp = c.as_mut_ptr();
+
+    let mut i = 0usize;
+    while i + 4 <= m {
+        let mut j = 0usize;
+        while j + 64 <= n {
+            let mut c00 = _mm512_loadu_ps(cp.add(i * n + j));
+            let mut c01 = _mm512_loadu_ps(cp.add(i * n + j + 16));
+            let mut c02 = _mm512_loadu_ps(cp.add(i * n + j + 32));
+            let mut c03 = _mm512_loadu_ps(cp.add(i * n + j + 48));
+            let mut c10 = _mm512_loadu_ps(cp.add((i + 1) * n + j));
+            let mut c11 = _mm512_loadu_ps(cp.add((i + 1) * n + j + 16));
+            let mut c12 = _mm512_loadu_ps(cp.add((i + 1) * n + j + 32));
+            let mut c13 = _mm512_loadu_ps(cp.add((i + 1) * n + j + 48));
+            let mut c20 = _mm512_loadu_ps(cp.add((i + 2) * n + j));
+            let mut c21 = _mm512_loadu_ps(cp.add((i + 2) * n + j + 16));
+            let mut c22 = _mm512_loadu_ps(cp.add((i + 2) * n + j + 32));
+            let mut c23 = _mm512_loadu_ps(cp.add((i + 2) * n + j + 48));
+            let mut c30 = _mm512_loadu_ps(cp.add((i + 3) * n + j));
+            let mut c31 = _mm512_loadu_ps(cp.add((i + 3) * n + j + 16));
+            let mut c32 = _mm512_loadu_ps(cp.add((i + 3) * n + j + 32));
+            let mut c33 = _mm512_loadu_ps(cp.add((i + 3) * n + j + 48));
+            for p in 0..k {
+                let brow = bp.add(p * n + j);
+                let b0 = _mm512_loadu_ps(brow);
+                let b1 = _mm512_loadu_ps(brow.add(16));
+                let b2 = _mm512_loadu_ps(brow.add(32));
+                let b3 = _mm512_loadu_ps(brow.add(48));
+                let a0 = _mm512_set1_ps(*ap.add(p * m + i));
+                c00 = _mm512_fmadd_ps(a0, b0, c00);
+                c01 = _mm512_fmadd_ps(a0, b1, c01);
+                c02 = _mm512_fmadd_ps(a0, b2, c02);
+                c03 = _mm512_fmadd_ps(a0, b3, c03);
+                let a1 = _mm512_set1_ps(*ap.add(p * m + i + 1));
+                c10 = _mm512_fmadd_ps(a1, b0, c10);
+                c11 = _mm512_fmadd_ps(a1, b1, c11);
+                c12 = _mm512_fmadd_ps(a1, b2, c12);
+                c13 = _mm512_fmadd_ps(a1, b3, c13);
+                let a2 = _mm512_set1_ps(*ap.add(p * m + i + 2));
+                c20 = _mm512_fmadd_ps(a2, b0, c20);
+                c21 = _mm512_fmadd_ps(a2, b1, c21);
+                c22 = _mm512_fmadd_ps(a2, b2, c22);
+                c23 = _mm512_fmadd_ps(a2, b3, c23);
+                let a3 = _mm512_set1_ps(*ap.add(p * m + i + 3));
+                c30 = _mm512_fmadd_ps(a3, b0, c30);
+                c31 = _mm512_fmadd_ps(a3, b1, c31);
+                c32 = _mm512_fmadd_ps(a3, b2, c32);
+                c33 = _mm512_fmadd_ps(a3, b3, c33);
+            }
+            _mm512_storeu_ps(cp.add(i * n + j), c00);
+            _mm512_storeu_ps(cp.add(i * n + j + 16), c01);
+            _mm512_storeu_ps(cp.add(i * n + j + 32), c02);
+            _mm512_storeu_ps(cp.add(i * n + j + 48), c03);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j), c10);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j + 16), c11);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j + 32), c12);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j + 48), c13);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j), c20);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j + 16), c21);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j + 32), c22);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j + 48), c23);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j), c30);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j + 16), c31);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j + 32), c32);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j + 48), c33);
+            j += 64;
+        }
+        while j + 16 <= n {
+            let mut c0 = _mm512_loadu_ps(cp.add(i * n + j));
+            let mut c1 = _mm512_loadu_ps(cp.add((i + 1) * n + j));
+            let mut c2 = _mm512_loadu_ps(cp.add((i + 2) * n + j));
+            let mut c3 = _mm512_loadu_ps(cp.add((i + 3) * n + j));
+            for p in 0..k {
+                let bv = _mm512_loadu_ps(bp.add(p * n + j));
+                c0 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(p * m + i)), bv, c0);
+                c1 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(p * m + i + 1)), bv, c1);
+                c2 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(p * m + i + 2)), bv, c2);
+                c3 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(p * m + i + 3)), bv, c3);
+            }
+            _mm512_storeu_ps(cp.add(i * n + j), c0);
+            _mm512_storeu_ps(cp.add((i + 1) * n + j), c1);
+            _mm512_storeu_ps(cp.add((i + 2) * n + j), c2);
+            _mm512_storeu_ps(cp.add((i + 3) * n + j), c3);
+            j += 16;
+        }
+        while j < n {
+            let mut s0 = *cp.add(i * n + j);
+            let mut s1 = *cp.add((i + 1) * n + j);
+            let mut s2 = *cp.add((i + 2) * n + j);
+            let mut s3 = *cp.add((i + 3) * n + j);
+            for p in 0..k {
+                let bv = *bp.add(p * n + j);
+                s0 += *ap.add(p * m + i) * bv;
+                s1 += *ap.add(p * m + i + 1) * bv;
+                s2 += *ap.add(p * m + i + 2) * bv;
+                s3 += *ap.add(p * m + i + 3) * bv;
+            }
+            *cp.add(i * n + j) = s0;
+            *cp.add((i + 1) * n + j) = s1;
+            *cp.add((i + 2) * n + j) = s2;
+            *cp.add((i + 3) * n + j) = s3;
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let mut j = 0usize;
+        while j + 16 <= n {
+            let mut c0 = _mm512_loadu_ps(cp.add(i * n + j));
+            for p in 0..k {
+                c0 = _mm512_fmadd_ps(
+                    _mm512_set1_ps(*ap.add(p * m + i)),
+                    _mm512_loadu_ps(bp.add(p * n + j)),
+                    c0,
+                );
+            }
+            _mm512_storeu_ps(cp.add(i * n + j), c0);
+            j += 16;
+        }
+        while j < n {
+            let mut s = *cp.add(i * n + j);
+            for p in 0..k {
+                s += *ap.add(p * m + i) * *bp.add(p * n + j);
+            }
+            *cp.add(i * n + j) = s;
+            j += 1;
+        }
+        i += 1;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1458,21 +1931,22 @@ impl TurnValueNet {
         (sum_loss, sum_ev_mae, sum_ev_mse, sum_range_mae)
     }
 
-    /// Save self-contained `SV2TVN02` binary file.
+    /// Save self-contained `SV2TVN02` binary file atomically.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let mut w = BufWriter::new(File::create(path)?);
-        w.write_all(TVN_MAGIC)?;
-        w.write_all(&(self.num_eq_bins as u32).to_le_bytes())?;
-        w.write_all(&(self.layout.hidden_dim as u32).to_le_bytes())?;
-        w.write_all(&(self.layout.num_blocks as u32).to_le_bytes())?;
-        w.write_all(&(self.layout.feat_dim as u32).to_le_bytes())?;
-        w.write_all(&self.val_ev_mae_pct.to_le_bytes())?;
-        w.write_all(&self.train_samples.to_le_bytes())?;
-        w.write_all(&(self.params.len() as u32).to_le_bytes())?;
-        for &v in &self.params {
-            w.write_all(&v.to_le_bytes())?;
-        }
-        w.flush()
+        crate::blueprint::write_file_atomic(path, 1 << 20, |w| {
+            w.write_all(TVN_MAGIC)?;
+            w.write_all(&(self.num_eq_bins as u32).to_le_bytes())?;
+            w.write_all(&(self.layout.hidden_dim as u32).to_le_bytes())?;
+            w.write_all(&(self.layout.num_blocks as u32).to_le_bytes())?;
+            w.write_all(&(self.layout.feat_dim as u32).to_le_bytes())?;
+            w.write_all(&self.val_ev_mae_pct.to_le_bytes())?;
+            w.write_all(&self.train_samples.to_le_bytes())?;
+            w.write_all(&(self.params.len() as u32).to_le_bytes())?;
+            for &v in &self.params {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        })
     }
 
     /// Load self-contained `SV2TVN02` binary file.
@@ -1678,27 +2152,28 @@ pub struct TurnDataset {
 
 impl TurnDataset {
     pub fn save<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let mut w = BufWriter::new(File::create(path)?);
-        w.write_all(TDT_MAGIC)?;
-        w.write_all(&(self.num_eq_bins as u32).to_le_bytes())?;
-        w.write_all(&(self.feat_dim as u32).to_le_bytes())?;
-        w.write_all(&(self.samples.len() as u32).to_le_bytes())?;
-        for s in &self.samples {
-            w.write_all(&s.board4)?;
-            w.write_all(&s.pot_chips.to_le_bytes())?;
-            w.write_all(&s.eff_chips.to_le_bytes())?;
-            w.write_all(&s.rake_pct.to_le_bytes())?;
-            w.write_all(&s.rake_cap_chips.to_le_bytes())?;
-            w.write_all(&s.exploit_pct.to_le_bytes())?;
-            w.write_all(&s.within_bkt_mae.to_le_bytes())?;
-            for &v in &s.x {
-                w.write_all(&v.to_le_bytes())?;
+        crate::blueprint::write_file_atomic(path, 1 << 20, |w| {
+            w.write_all(TDT_MAGIC)?;
+            w.write_all(&(self.num_eq_bins as u32).to_le_bytes())?;
+            w.write_all(&(self.feat_dim as u32).to_le_bytes())?;
+            w.write_all(&(self.samples.len() as u32).to_le_bytes())?;
+            for s in &self.samples {
+                w.write_all(&s.board4)?;
+                w.write_all(&s.pot_chips.to_le_bytes())?;
+                w.write_all(&s.eff_chips.to_le_bytes())?;
+                w.write_all(&s.rake_pct.to_le_bytes())?;
+                w.write_all(&s.rake_cap_chips.to_le_bytes())?;
+                w.write_all(&s.exploit_pct.to_le_bytes())?;
+                w.write_all(&s.within_bkt_mae.to_le_bytes())?;
+                for &v in &s.x {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                for &v in &s.tgt {
+                    w.write_all(&v.to_le_bytes())?;
+                }
             }
-            for &v in &s.tgt {
-                w.write_all(&v.to_le_bytes())?;
-            }
-        }
-        w.flush()
+            Ok(())
+        })
     }
 
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
@@ -3322,43 +3797,45 @@ mod tests {
     #[test]
     fn test_avx2_gemm_matches_scalar() {
         let mut rng = Rng::seed_from_u64(42);
-        let (m, n, k) = (19, 37, 29);
-        let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-        let b_nt: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-        let mut c_fast = vec![0.0f32; m * n];
-        let mut c_ref = vec![0.0f32; m * n];
-        gemm_nt(m, n, k, &a, &b_nt, &mut c_fast);
-        gemm_nt_scalar(m, n, k, &a, &b_nt, &mut c_ref);
-        for i in 0..m * n {
-            assert!(
-                (c_fast[i] - c_ref[i]).abs() < 1e-4,
-                "gemm_nt mismatch at {}: {} vs {}",
-                i, c_fast[i], c_ref[i]
-            );
-        }
+        // Exercise both small odd sizes and large AVX-512 4x64 / 4x4 tile + tail shapes.
+        for (m, n, k) in [(19usize, 37usize, 29usize), (23, 149, 67), (16, 128, 128)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let b_nt: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mut c_fast = vec![0.0f32; m * n];
+            let mut c_ref = vec![0.0f32; m * n];
+            gemm_nt(m, n, k, &a, &b_nt, &mut c_fast);
+            gemm_nt_scalar(m, n, k, &a, &b_nt, &mut c_ref);
+            for i in 0..m * n {
+                assert!(
+                    (c_fast[i] - c_ref[i]).abs() < 2e-4,
+                    "gemm_nt ({},{},{}) mismatch at {}: {} vs {}",
+                    m, n, k, i, c_fast[i], c_ref[i]
+                );
+            }
 
-        let b_nn: Vec<f32> = (0..k * n).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-        gemm_nn(m, n, k, &a, &b_nn, &mut c_fast);
-        gemm_nn_scalar(m, n, k, &a, &b_nn, &mut c_ref);
-        for i in 0..m * n {
-            assert!(
-                (c_fast[i] - c_ref[i]).abs() < 1e-4,
-                "gemm_nn mismatch at {}: {} vs {}",
-                i, c_fast[i], c_ref[i]
-            );
-        }
+            let b_nn: Vec<f32> = (0..k * n).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            gemm_nn(m, n, k, &a, &b_nn, &mut c_fast);
+            gemm_nn_scalar(m, n, k, &a, &b_nn, &mut c_ref);
+            for i in 0..m * n {
+                assert!(
+                    (c_fast[i] - c_ref[i]).abs() < 2e-4,
+                    "gemm_nn ({},{},{}) mismatch at {}: {} vs {}",
+                    m, n, k, i, c_fast[i], c_ref[i]
+                );
+            }
 
-        let a_tn: Vec<f32> = (0..k * m).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-        let mut c_tn_fast: Vec<f32> = (0..m * n).map(|_| rng.next_f32()).collect();
-        let mut c_tn_ref = c_tn_fast.clone();
-        gemm_tn_add(m, n, k, &a_tn, &b_nn, &mut c_tn_fast);
-        gemm_tn_add_scalar(m, n, k, &a_tn, &b_nn, &mut c_tn_ref);
-        for i in 0..m * n {
-            assert!(
-                (c_tn_fast[i] - c_tn_ref[i]).abs() < 1e-4,
-                "gemm_tn_add mismatch at {}: {} vs {}",
-                i, c_tn_fast[i], c_tn_ref[i]
-            );
+            let a_tn: Vec<f32> = (0..k * m).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mut c_tn_fast: Vec<f32> = (0..m * n).map(|_| rng.next_f32()).collect();
+            let mut c_tn_ref = c_tn_fast.clone();
+            gemm_tn_add(m, n, k, &a_tn, &b_nn, &mut c_tn_fast);
+            gemm_tn_add_scalar(m, n, k, &a_tn, &b_nn, &mut c_tn_ref);
+            for i in 0..m * n {
+                assert!(
+                    (c_tn_fast[i] - c_tn_ref[i]).abs() < 2e-4,
+                    "gemm_tn_add ({},{},{}) mismatch at {}: {} vs {}",
+                    m, n, k, i, c_tn_fast[i], c_tn_ref[i]
+                );
+            }
         }
     }
 

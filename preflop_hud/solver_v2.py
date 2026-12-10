@@ -43,7 +43,7 @@ from .spot import POSITION_NAMES
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CRATE_DIR = os.path.join(ROOT, "solver_v2")
-DATA_DIR = os.path.join(ROOT, "data", "solver_v2")
+DATA_DIR = os.environ.get("SOLVER_V2_DATA_DIR") or os.path.join(ROOT, "data", "solver_v2")
 DEFAULT_BUCKETS = os.path.join(DATA_DIR, "buckets_200_deep.bkt")
 MIN_CHART_ITERS = 200_000_000   # skip under-trained test exports (e.g. 20M lean) for live preflop charts
 

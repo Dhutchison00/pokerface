@@ -19,6 +19,44 @@ const BP_MAGIC: &[u8; 8] = b"SV2BPR01";
 const RESCALE_LIMIT: i64 = 1_000_000_000;
 const MAX_REGRET: i64 = 1_500_000_000;
 
+/// Atomically write a binary artifact by streaming into `<path>.tmp.<pid>` in the same
+/// directory, flushing/closing the file handle, and renaming into place (POSIX-atomic on Linux).
+/// Guarantees interrupted runs never leave half-written `.bp`, `.ckpt`, `.bkt`, `.tdt`, or `.tvn`
+/// files that resume scripts would mistake for completed artifacts.
+pub(crate) fn write_file_atomic<P, F>(path: P, buf_cap: usize, write_fn: F) -> std::io::Result<()>
+where
+    P: AsRef<Path>,
+    F: FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+{
+    let dest = path.as_ref();
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    let res = (|| -> std::io::Result<()> {
+        let file = File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(buf_cap.max(8192), file);
+        write_fn(&mut w)?;
+        w.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub struct TrainingBlueprint {
     pub tree: GameTree,
     pub abstraction: CardAbstraction,
@@ -409,84 +447,85 @@ impl TrainingBlueprint {
     /// Stream current training state directly to a `.bp` inference file with ~0 extra RAM
     /// (avoids cloning `GameTree` or allocating a multi-GB policy buffer alongside training regrets).
     pub fn save_inference_streaming<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-        w.write_all(BP_MAGIC)?;
-        let cfg_str = self.tree.config.to_json().to_string_compact();
-        let cfg_bytes = cfg_str.as_bytes();
-        w.write_all(&(cfg_bytes.len() as u32).to_le_bytes())?;
-        w.write_all(cfg_bytes)?;
-        w.write_all(&self.iterations.load(Ordering::Relaxed).to_le_bytes())?;
-        w.write_all(&(self.regrets.len() as u64).to_le_bytes())?;
-        w.write_all(&(self.preflop_avg.len() as u64).to_le_bytes())?;
+        write_file_atomic(path, 1 << 20, |w| {
+            w.write_all(BP_MAGIC)?;
+            let cfg_str = self.tree.config.to_json().to_string_compact();
+            let cfg_bytes = cfg_str.as_bytes();
+            w.write_all(&(cfg_bytes.len() as u32).to_le_bytes())?;
+            w.write_all(cfg_bytes)?;
+            w.write_all(&self.iterations.load(Ordering::Relaxed).to_le_bytes())?;
+            w.write_all(&(self.regrets.len() as u64).to_le_bytes())?;
+            w.write_all(&(self.preflop_avg.len() as u64).to_le_bytes())?;
 
-        // Pass 1: stream quantized `u8` policy in exact `data_offset` order (tree nodes are
-        // allocated sequentially in `data_offset` order!).
-        let mut preflop_exact = vec![0.0f32; self.preflop_avg.len()];
-        let mut probs = [0.0f32; 16];
-        let mut qbuf = [0u8; 16];
-        let mut node_qbuf: Vec<u8> = Vec::with_capacity(4096);
-        let mut expected_off = 0u64;
+            // Pass 1: stream quantized `u8` policy in exact `data_offset` order (tree nodes are
+            // allocated sequentially in `data_offset` order!).
+            let mut preflop_exact = vec![0.0f32; self.preflop_avg.len()];
+            let mut probs = [0.0f32; 16];
+            let mut qbuf = [0u8; 16];
+            let mut node_qbuf: Vec<u8> = Vec::with_capacity(4096);
+            let mut expected_off = 0u64;
 
-        for (nid, node) in self.tree.nodes.iter().enumerate() {
-            if let NodeKind::Decision {
-                street,
-                num_actions,
-                data_offset,
-                preflop_avg_offset,
-                ..
-            } = *node
-            {
-                debug_assert_eq!(data_offset, expected_off);
-                let na = num_actions as usize;
-                let nb = self.abstraction.num_buckets(street as usize);
-                if street > 0 {
-                    node_qbuf.resize(nb * na, 0);
-                    self.fill_postflop_node_quantized(
-                        nid as u32,
-                        data_offset as usize,
-                        na,
-                        nb,
-                        &mut node_qbuf,
-                    );
-                    w.write_all(&node_qbuf)?;
-                } else {
-                    for b in 0..nb {
-                        let doff = data_offset as usize + b * na;
-                        if preflop_avg_offset != u64::MAX {
-                            let poff = preflop_avg_offset as usize + b * na;
-                            let mut sum = 0.0f64;
-                            for a in 0..na {
-                                let v = self.preflop_avg[poff + a].load(Ordering::Relaxed).max(0) as f64;
-                                probs[a] = v as f32;
-                                sum += v;
-                            }
-                            if sum > 0.0 {
+            for (nid, node) in self.tree.nodes.iter().enumerate() {
+                if let NodeKind::Decision {
+                    street,
+                    num_actions,
+                    data_offset,
+                    preflop_avg_offset,
+                    ..
+                } = *node
+                {
+                    debug_assert_eq!(data_offset, expected_off);
+                    let na = num_actions as usize;
+                    let nb = self.abstraction.num_buckets(street as usize);
+                    if street > 0 {
+                        node_qbuf.resize(nb * na, 0);
+                        self.fill_postflop_node_quantized(
+                            nid as u32,
+                            data_offset as usize,
+                            na,
+                            nb,
+                            &mut node_qbuf,
+                        );
+                        w.write_all(&node_qbuf)?;
+                    } else {
+                        for b in 0..nb {
+                            let doff = data_offset as usize + b * na;
+                            if preflop_avg_offset != u64::MAX {
+                                let poff = preflop_avg_offset as usize + b * na;
+                                let mut sum = 0.0f64;
                                 for a in 0..na {
-                                    probs[a] = (probs[a] as f64 / sum) as f32;
+                                    let v = self.preflop_avg[poff + a].load(Ordering::Relaxed).max(0) as f64;
+                                    probs[a] = v as f32;
+                                    sum += v;
+                                }
+                                if sum > 0.0 {
+                                    for a in 0..na {
+                                        probs[a] = (probs[a] as f64 / sum) as f32;
+                                    }
+                                } else {
+                                    self.regret_matching(doff, na, &mut probs);
+                                }
+                                for a in 0..na {
+                                    preflop_exact[poff + a] = probs[a];
                                 }
                             } else {
                                 self.regret_matching(doff, na, &mut probs);
                             }
-                            for a in 0..na {
-                                preflop_exact[poff + a] = probs[a];
-                            }
-                        } else {
-                            self.regret_matching(doff, na, &mut probs);
+                            quantize_probs(&probs[..na], &mut qbuf[..na]);
+                            w.write_all(&qbuf[..na])?;
                         }
-                        quantize_probs(&probs[..na], &mut qbuf[..na]);
-                        w.write_all(&qbuf[..na])?;
                     }
+                    expected_off += (nb * na) as u64;
                 }
-                expected_off += (nb * na) as u64;
             }
-        }
-        debug_assert_eq!(expected_off as usize, self.regrets.len());
+            debug_assert_eq!(expected_off as usize, self.regrets.len());
 
-        // Pass 2: write exact float32 preflop average strategies.
-        for &v in &preflop_exact {
-            w.write_all(&v.to_le_bytes())?;
-        }
-        w.flush()
+            // Pass 2: write exact float32 preflop average strategies.
+            for &v in &preflop_exact {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        })
     }
 
     /// Export current state to a compact quantized `InferenceBlueprint`.
@@ -560,32 +599,33 @@ impl TrainingBlueprint {
     }
 
     pub fn save_checkpoint<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-        w.write_all(CKPT_MAGIC)?;
-        let cfg_str = self.tree.config.to_json().to_string_compact();
-        let cfg_bytes = cfg_str.as_bytes();
-        w.write_all(&(cfg_bytes.len() as u32).to_le_bytes())?;
-        w.write_all(cfg_bytes)?;
-        w.write_all(&self.iterations.load(Ordering::Relaxed).to_le_bytes())?;
-        w.write_all(&self.discount_steps.load(Ordering::Relaxed).to_le_bytes())?;
-        w.write_all(&(self.regrets.len() as u64).to_le_bytes())?;
-        w.write_all(&(self.preflop_avg.len() as u64).to_le_bytes())?;
-        const CHUNK: usize = 262_144; // 1 MB of i32s
-        let mut buf = vec![0u8; CHUNK * 4];
-        for slice in self.regrets.chunks(CHUNK) {
-            for (i, cell) in slice.iter().enumerate() {
-                buf[i * 4..(i + 1) * 4].copy_from_slice(&cell.load(Ordering::Relaxed).to_le_bytes());
+        write_file_atomic(path, 1 << 20, |w| {
+            w.write_all(CKPT_MAGIC)?;
+            let cfg_str = self.tree.config.to_json().to_string_compact();
+            let cfg_bytes = cfg_str.as_bytes();
+            w.write_all(&(cfg_bytes.len() as u32).to_le_bytes())?;
+            w.write_all(cfg_bytes)?;
+            w.write_all(&self.iterations.load(Ordering::Relaxed).to_le_bytes())?;
+            w.write_all(&self.discount_steps.load(Ordering::Relaxed).to_le_bytes())?;
+            w.write_all(&(self.regrets.len() as u64).to_le_bytes())?;
+            w.write_all(&(self.preflop_avg.len() as u64).to_le_bytes())?;
+            const CHUNK: usize = 262_144; // 1 MB of i32s
+            let mut buf = vec![0u8; CHUNK * 4];
+            for slice in self.regrets.chunks(CHUNK) {
+                for (i, cell) in slice.iter().enumerate() {
+                    buf[i * 4..(i + 1) * 4].copy_from_slice(&cell.load(Ordering::Relaxed).to_le_bytes());
+                }
+                w.write_all(&buf[..slice.len() * 4])?;
             }
-            w.write_all(&buf[..slice.len() * 4])?;
-        }
-        let mut buf8 = vec![0u8; 65_536 * 8];
-        for slice in self.preflop_avg.chunks(65_536) {
-            for (i, cell) in slice.iter().enumerate() {
-                buf8[i * 8..(i + 1) * 8].copy_from_slice(&cell.load(Ordering::Relaxed).to_le_bytes());
+            let mut buf8 = vec![0u8; 65_536 * 8];
+            for slice in self.preflop_avg.chunks(65_536) {
+                for (i, cell) in slice.iter().enumerate() {
+                    buf8[i * 8..(i + 1) * 8].copy_from_slice(&cell.load(Ordering::Relaxed).to_le_bytes());
+                }
+                w.write_all(&buf8[..slice.len() * 8])?;
             }
-            w.write_all(&buf8[..slice.len() * 8])?;
-        }
-        w.flush()
+            Ok(())
+        })
     }
 
     pub fn load_checkpoint<P: AsRef<Path>>(
@@ -793,20 +833,21 @@ impl InferenceBlueprint {
     }
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
-        let mut w = BufWriter::new(File::create(path)?);
-        w.write_all(BP_MAGIC)?;
-        let cfg_str = self.tree.config.to_json().to_string_compact();
-        let cfg_bytes = cfg_str.as_bytes();
-        w.write_all(&(cfg_bytes.len() as u32).to_le_bytes())?;
-        w.write_all(cfg_bytes)?;
-        w.write_all(&self.iterations.to_le_bytes())?;
-        w.write_all(&(self.policy.len() as u64).to_le_bytes())?;
-        w.write_all(&(self.preflop_exact.len() as u64).to_le_bytes())?;
-        w.write_all(&self.policy)?;
-        for &v in &self.preflop_exact {
-            w.write_all(&v.to_le_bytes())?;
-        }
-        w.flush()
+        write_file_atomic(path, 1 << 20, |w| {
+            w.write_all(BP_MAGIC)?;
+            let cfg_str = self.tree.config.to_json().to_string_compact();
+            let cfg_bytes = cfg_str.as_bytes();
+            w.write_all(&(cfg_bytes.len() as u32).to_le_bytes())?;
+            w.write_all(cfg_bytes)?;
+            w.write_all(&self.iterations.to_le_bytes())?;
+            w.write_all(&(self.policy.len() as u64).to_le_bytes())?;
+            w.write_all(&(self.preflop_exact.len() as u64).to_le_bytes())?;
+            w.write_all(&self.policy)?;
+            for &v in &self.preflop_exact {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        })
     }
 
     pub fn load<P: AsRef<Path>>(path: P, abstraction: CardAbstraction) -> Result<Self, String> {
@@ -923,48 +964,50 @@ impl InferenceBlueprint {
             }
         }
 
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(out_path).map_err(|e| e.to_string())?);
-        w.write_all(BP_MAGIC).map_err(|e| e.to_string())?;
-        w.write_all(&(snaps[0].cfg_bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&snaps[0].cfg_bytes).map_err(|e| e.to_string())?;
-        w.write_all(&max_iter.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&n_pol.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&n_pre.to_le_bytes()).map_err(|e| e.to_string())?;
-
         let k = snaps.len() as f64;
-        const CHUNK: usize = 1 << 20; // 1 MB chunk
-        let mut buf = vec![0u8; CHUNK];
-        let mut sum = vec![0u32; CHUNK];
-        let mut out_b = vec![0u8; CHUNK];
-        let mut rem = n_pol as usize;
-        while rem > 0 {
-            let take = rem.min(CHUNK);
-            sum[..take].fill(0);
-            for s in &mut snaps {
-                s.reader.read_exact(&mut buf[..take]).map_err(|e| e.to_string())?;
-                for i in 0..take {
-                    sum[i] += buf[i] as u32;
-                }
-            }
-            for i in 0..take {
-                out_b[i] = (sum[i] as f64 / k).round() as u8;
-            }
-            w.write_all(&out_b[..take]).map_err(|e| e.to_string())?;
-            rem -= take;
-        }
+        write_file_atomic(out_path, 1 << 20, |w| {
+            w.write_all(BP_MAGIC)?;
+            w.write_all(&(snaps[0].cfg_bytes.len() as u32).to_le_bytes())?;
+            w.write_all(&snaps[0].cfg_bytes)?;
+            w.write_all(&max_iter.to_le_bytes())?;
+            w.write_all(&n_pol.to_le_bytes())?;
+            w.write_all(&n_pre.to_le_bytes())?;
 
-        // Stream float32 preflop exact strategies
-        let mut b4 = [0u8; 4];
-        for _ in 0..n_pre {
-            let mut acc = 0.0f64;
-            for s in &mut snaps {
-                s.reader.read_exact(&mut b4).map_err(|e| e.to_string())?;
-                acc += f32::from_le_bytes(b4) as f64;
+            const CHUNK: usize = 1 << 20; // 1 MB chunk
+            let mut buf = vec![0u8; CHUNK];
+            let mut sum = vec![0u32; CHUNK];
+            let mut out_b = vec![0u8; CHUNK];
+            let mut rem = n_pol as usize;
+            while rem > 0 {
+                let take = rem.min(CHUNK);
+                sum[..take].fill(0);
+                for s in &mut snaps {
+                    s.reader.read_exact(&mut buf[..take])?;
+                    for i in 0..take {
+                        sum[i] += buf[i] as u32;
+                    }
+                }
+                for i in 0..take {
+                    out_b[i] = (sum[i] as f64 / k).round() as u8;
+                }
+                w.write_all(&out_b[..take])?;
+                rem -= take;
             }
-            let avg = (acc / k) as f32;
-            w.write_all(&avg.to_le_bytes()).map_err(|e| e.to_string())?;
-        }
-        w.flush().map_err(|e| e.to_string())
+
+            // Stream float32 preflop exact strategies
+            let mut b4 = [0u8; 4];
+            for _ in 0..n_pre {
+                let mut acc = 0.0f64;
+                for s in &mut snaps {
+                    s.reader.read_exact(&mut b4)?;
+                    acc += f32::from_le_bytes(b4) as f64;
+                }
+                let avg = (acc / k) as f32;
+                w.write_all(&avg.to_le_bytes())?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// Average multiple `.bp` snapshot files into a single smoothed `.bp` file (Pluribus postflop averaging).
