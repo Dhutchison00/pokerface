@@ -694,7 +694,13 @@ class OpenPokerEngine:
         num_threads: int = 8,
         seed: int = 20261207,
     ):
-        self.profile = "exploit" if str(profile).lower() in ("exploit", "soft_pool", "limp_station") else "gto"
+        p_low = str(profile).lower()
+        if p_low in ("station", "limp_station", "fish"):
+            self.profile = "station"
+        elif p_low in ("exploit", "soft_pool", "soft"):
+            self.profile = "exploit"
+        else:
+            self.profile = "gto"
         self.flop_time_ms = int(flop_time_ms)
         self.carry_time_ms = int(carry_time_ms)
         self.turn_time_ms = int(turn_time_ms)
@@ -713,7 +719,7 @@ class OpenPokerEngine:
                 num_players=6,
                 stack_bb=100.0,
                 rake_pct=0.0,
-                has_limp=(self.profile == "exploit"),
+                has_limp=(self.profile != "gto"),
                 multiway_players=5,
             )
             if sel is not None:
@@ -740,7 +746,10 @@ class OpenPokerEngine:
         info = self._server.start()
         if info.get("has_blueprint"):
             req: dict[str, Any] = {"cmd": "preflop", "min_prob": MIN_BP_PREFLOP_PROB}
-            if self.profile == "exploit":
+            if self.profile == "station":
+                req["opp_profile"] = "limp_station"
+                req["opp_mix"] = 0.70
+            elif self.profile == "exploit":
                 req["opp_profile"] = "soft_pool"
                 req["opp_mix"] = 0.50
             pf = self._server.request(req)
@@ -2041,7 +2050,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Play live 6-max NLHE on OpenPoker.ai using solver_v2")
     ap.add_argument("--hands", type=int, default=15, help="Completed hands to play before clean leave_table")
     ap.add_argument("--buy-in", type=int, default=2000, help="Table buy-in in chips (1000-5000, default 2000 = 100bb)")
-    ap.add_argument("--profile", choices=["gto", "exploit"], default="gto", help="Strategy profile: pure GTO or soft-pool Exploit")
+    ap.add_argument("--profile", choices=["gto", "exploit", "station"], default="gto", help="Strategy profile: pure GTO, soft-pool Exploit, or heavy-fish Station")
     ap.add_argument("--blueprint", default=None, help="Optional explicit .bp blueprint override")
     ap.add_argument("--auto-rebuy", action="store_true", help="Enable season auto-rebuy")
     ap.add_argument("--flop-ms", type=int, default=2200)

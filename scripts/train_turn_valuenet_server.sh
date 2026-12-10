@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# Turnkey "Max" Cloud Server ReBeL TurnValueNet Trainer for solver_v2 (Milestone 5)
+# Turnkey "Max" & "Ultra" Cloud Server ReBeL TurnValueNet Trainer for solver_v2 (Milestone 5)
 #
-# Full 2-Stage ReBeL Pipeline (sharded & resumable!):
+# Full Multi-Round ReBeL Pipeline (sharded & resumable!):
 #   Stage 1: Generate broad synthetic exact Turn PBS shards (`gen-turn-data`)
-#   Stage 2: Train bootstrap TurnValueNet (`turn_valuenet_server_boot.tvn`)
-#   Stage 3: Generate TRUE ReBeL Flop-equilibrium Turn PBS shards (`gen-rebel-turn-data`)
-#            by solving random stratified Flops with `flop_dl` + exact `exact_hu` Turn CFVs
+#   Stage 2: Train bootstrap TurnValueNet (`boot.tvn`)
+#   Stage 3: Generate Round-1 ReBeL Flop-equilibrium Turn PBS shards (`gen-rebel-turn-data`)
+#   Stage 3b (ultra only): Train Mid TurnValueNet (`H=768 L=4`) on synth+R1, then generate
+#            Round-2 ReBeL shards from the strong Mid model (`target-exploit 0.15%`)!
 #   Stage 4: Train final wide Pre-Norm Residual MLP (`SV2TVN02`) on ALL combined shards
 #
-# The finished `.tvn` file is only ~10-24 MB and drops straight onto a local desktop
-# for sub-3.5s HU Flop search with zero GPU VRAM overhead!
-#
 # Usage:
-#   ./scripts/train_turn_valuenet_server.sh standard [THREADS]   # 40k synth + 80k ReBeL = 120k PBSs, H=512 L=4 (~10.5 MB)
-#   ./scripts/train_turn_valuenet_server.sh max      [THREADS]   # 60k synth + 180k ReBeL = 240k PBSs, H=768 L=4 (~23.5 MB)
+#   ./scripts/train_turn_valuenet_server.sh standard [THREADS]   # 120k PBSs, B=128, H=512  L=4 (~10.5 MB)
+#   ./scripts/train_turn_valuenet_server.sh max      [THREADS]   # 240k PBSs, B=192, H=768  L=4 (~23.5 MB)
+#   ./scripts/train_turn_valuenet_server.sh ultra    [THREADS]   # 640k PBSs, 2-round ReBeL, B=256, H=1024 L=4 (~42 MB)
 #
-# Safe to interrupt and re-run: completed shards and boot model are reused automatically!
+# Safe to interrupt and re-run: completed shards and intermediate models are reused automatically!
 
 set -euo pipefail
 
@@ -28,10 +27,23 @@ DATA_DIR="${DATA_DIR:-$ROOT_DIR/data/solver_v2}"
 SHARD_DIR="${SHARD_DIR:-$DATA_DIR/turn_pbs_server_shards}"
 mkdir -p "$DATA_DIR" "$SHARD_DIR"
 
+# `gen-turn-data` & `gen-rebel-turn-data` scale linearly to all 256 threads; `train-turn-net`
+# mini-batch GEMM/LayerNorm sync is fastest on <= 64 threads (single socket / low sync overhead).
+TRAIN_THREADS="$THREADS"
+if [[ "$TRAIN_THREADS" -gt 64 ]]; then
+    TRAIN_THREADS=64
+fi
+
 BIN="$ROOT_DIR/solver_v2/target/release/solver_v2"
 
 echo "[turn_net_server] Building solver_v2 with target-cpu=native (AVX2/AVX-512)..."
 RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path "$ROOT_DIR/solver_v2/Cargo.toml"
+
+REBEL_R2_SHARDS=0
+TARGET_EXPLOIT="0.25"
+MAX_TURN_ITERS=200
+MID_H=768
+MID_L=4
 
 case "$MODE" in
     standard)
@@ -64,21 +76,45 @@ case "$MODE" in
         WD="0.002"
         OUT_TVN="$DATA_DIR/turn_valuenet_server_max.tvn"
         ;;
+    ultra)
+        # Designed for 128-256 thread servers: 2-round ReBeL (80k synth + 200k R1 + 360k R2 = 640k PBSs)
+        # with tighter 0.15% Turn exploitability labels, B=256 dynamic buckets, H=1024 L=4 (~42 MB .tvn).
+        SYNTH_SHARDS=4
+        REBEL_SHARDS=10
+        REBEL_R2_SHARDS=18
+        SAMPLES_PER_SHARD=20000
+        TARGET_EXPLOIT="0.15"
+        MAX_TURN_ITERS=300
+        EQ_BINS=64      # B = 256 dynamic (64 eq bins x 4 river-potential classes)
+        BOOT_H=512
+        BOOT_L=3
+        MID_H=768
+        MID_L=4
+        HIDDEN=1024
+        BLOCKS=4
+        EPOCHS=120
+        BATCH=1024
+        LR="0.0010"
+        WD="0.002"
+        OUT_TVN="$DATA_DIR/turn_valuenet_server_ultra.tvn"
+        ;;
     *)
-        echo "Usage: $0 {standard|max} [THREADS]" >&2
+        echo "Usage: $0 {standard|max|ultra} [THREADS]" >&2
         exit 2
         ;;
 esac
 
 TOTAL_SYNTH=$((SYNTH_SHARDS * SAMPLES_PER_SHARD))
 TOTAL_REBEL=$((REBEL_SHARDS * SAMPLES_PER_SHARD))
-TOTAL_SAMPLES=$((TOTAL_SYNTH + TOTAL_REBEL))
+TOTAL_REBEL_R2=$((REBEL_R2_SHARDS * SAMPLES_PER_SHARD))
+TOTAL_SAMPLES=$((TOTAL_SYNTH + TOTAL_REBEL + TOTAL_REBEL_R2))
 BOOT_TVN="$SHARD_DIR/turn_valuenet_${MODE}_eb${EQ_BINS}_boot.tvn"
+MID_TVN="$SHARD_DIR/turn_valuenet_${MODE}_eb${EQ_BINS}_mid.tvn"
 
 echo ""
 echo "========================================================================"
-echo "[turn_net_server] MODE=$MODE | ${TOTAL_SYNTH} synth + ${TOTAL_REBEL} ReBeL = ${TOTAL_SAMPLES} exact Turn PBSs"
-echo "[turn_net_server] EQ_BINS=${EQ_BINS} (B=$((EQ_BINS * 4))) | H=${HIDDEN} L=${BLOCKS} | THREADS=${THREADS}"
+echo "[turn_net_server] MODE=$MODE | ${TOTAL_SYNTH} synth + ${TOTAL_REBEL} R1 + ${TOTAL_REBEL_R2} R2 = ${TOTAL_SAMPLES} exact Turn PBSs"
+echo "[turn_net_server] EQ_BINS=${EQ_BINS} (B=$((EQ_BINS * 4))) | H=${HIDDEN} L=${BLOCKS} | target_expl=${TARGET_EXPLOIT}% | GEN_THREADS=${THREADS} TRAIN_THREADS=${TRAIN_THREADS}"
 echo "========================================================================"
 
 SYNTH_LIST=()
@@ -92,8 +128,8 @@ for i in $(seq -w 1 "$SYNTH_SHARDS"); do
         "$BIN" gen-turn-data \
             --eq-bins "$EQ_BINS" \
             --samples "$SAMPLES_PER_SHARD" \
-            --target-exploit 0.25 \
-            --max-iters 200 \
+            --target-exploit "$TARGET_EXPLOIT" \
+            --max-iters "$MAX_TURN_ITERS" \
             --threads "$THREADS" \
             --seed "$SEED" \
             --out "$SHARD_PATH"
@@ -116,7 +152,7 @@ else
         --lr "$LR" \
         --weight-decay 0.005 \
         --val-frac 0.03 \
-        --threads "$THREADS" \
+        --threads "$TRAIN_THREADS" \
         --seed 20261206 \
         --out "$BOOT_TVN"
 fi
@@ -126,14 +162,14 @@ for i in $(seq -w 1 "$REBEL_SHARDS"); do
     SHARD_PATH="$SHARD_DIR/turn_pbs_${MODE}_eb${EQ_BINS}_rebel_${i}.tdt"
     SEED=$((20275000 + 10#$i * 104729))
     if [[ -f "$SHARD_PATH" ]]; then
-        echo "[turn_net_server] Reusing ReBeL shard ${i}/${REBEL_SHARDS}: $SHARD_PATH"
+        echo "[turn_net_server] Reusing ReBeL R1 shard ${i}/${REBEL_SHARDS}: $SHARD_PATH"
     else
-        echo "[turn_net_server] Generating ReBeL Flop-leaf shard ${i}/${REBEL_SHARDS} (${SAMPLES_PER_SHARD} PBSs, seed=${SEED})..."
+        echo "[turn_net_server] Generating ReBeL R1 Flop-leaf shard ${i}/${REBEL_SHARDS} (${SAMPLES_PER_SHARD} PBSs, seed=${SEED})..."
         "$BIN" gen-rebel-turn-data \
             --turn-net "$BOOT_TVN" \
             --samples "$SAMPLES_PER_SHARD" \
-            --target-exploit 0.25 \
-            --max-iters 200 \
+            --target-exploit "$TARGET_EXPLOIT" \
+            --max-iters "$MAX_TURN_ITERS" \
             --threads "$THREADS" \
             --seed "$SEED" \
             --out "$SHARD_PATH"
@@ -141,10 +177,53 @@ for i in $(seq -w 1 "$REBEL_SHARDS"); do
     REBEL_LIST+=("$SHARD_PATH")
 done
 
-ALL_SHARDS=("${SYNTH_LIST[@]}" "${REBEL_LIST[@]}")
+REBEL_R2_LIST=()
+if [[ "$REBEL_R2_SHARDS" -gt 0 ]]; then
+    R1_ALL=("${SYNTH_LIST[@]}" "${REBEL_LIST[@]}")
+    R1_DATA_ARG="$(IFS=,; echo "${R1_ALL[*]}")"
+    if [[ -f "$MID_TVN" ]]; then
+        echo "[turn_net_server] Reusing Round-1 Mid TurnValueNet: $MID_TVN"
+    else
+        echo ""
+        echo "[turn_net_server] Stage 3a (ultra): Training Round-1 Mid TurnValueNet -> $MID_TVN ..."
+        "$BIN" train-turn-net \
+            --data "$R1_DATA_ARG" \
+            --hidden "$MID_H" \
+            --blocks "$MID_L" \
+            --epochs 90 \
+            --batch "$BATCH" \
+            --lr "$LR" \
+            --weight-decay "$WD" \
+            --val-frac 0.03 \
+            --threads "$TRAIN_THREADS" \
+            --seed 20261209 \
+            --out "$MID_TVN"
+    fi
+
+    for i in $(seq -w 1 "$REBEL_R2_SHARDS"); do
+        SHARD_PATH="$SHARD_DIR/turn_pbs_${MODE}_eb${EQ_BINS}_rebel2_${i}.tdt"
+        SEED=$((20285000 + 10#$i * 1299709))
+        if [[ -f "$SHARD_PATH" ]]; then
+            echo "[turn_net_server] Reusing ReBeL R2 shard ${i}/${REBEL_R2_SHARDS}: $SHARD_PATH"
+        else
+            echo "[turn_net_server] Generating ReBeL R2 Flop-leaf shard ${i}/${REBEL_R2_SHARDS} (${SAMPLES_PER_SHARD} PBSs, seed=${SEED})..."
+            "$BIN" gen-rebel-turn-data \
+                --turn-net "$MID_TVN" \
+                --samples "$SAMPLES_PER_SHARD" \
+                --target-exploit "$TARGET_EXPLOIT" \
+                --max-iters "$MAX_TURN_ITERS" \
+                --threads "$THREADS" \
+                --seed "$SEED" \
+                --out "$SHARD_PATH"
+        fi
+        REBEL_R2_LIST+=("$SHARD_PATH")
+    done
+fi
+
+ALL_SHARDS=("${SYNTH_LIST[@]}" "${REBEL_LIST[@]}" "${REBEL_R2_LIST[@]}")
 DATA_ARG="$(IFS=,; echo "${ALL_SHARDS[*]}")"
 echo ""
-echo "[turn_net_server] Stage 4: Training final Server-Max TurnValueNet -> $OUT_TVN ..."
+echo "[turn_net_server] Stage 4: Training final TurnValueNet -> $OUT_TVN ..."
 "$BIN" train-turn-net \
     --data "$DATA_ARG" \
     --hidden "$HIDDEN" \
@@ -154,7 +233,7 @@ echo "[turn_net_server] Stage 4: Training final Server-Max TurnValueNet -> $OUT_
     --lr "$LR" \
     --weight-decay "$WD" \
     --val-frac 0.03 \
-    --threads "$THREADS" \
+    --threads "$TRAIN_THREADS" \
     --seed 20261208 \
     --out "$OUT_TVN"
 

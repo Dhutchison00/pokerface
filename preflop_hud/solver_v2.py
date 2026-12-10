@@ -198,33 +198,29 @@ def _resolve_asset(path: str | None) -> str | None:
 
 
 def _infer_buckets_for_bp(bp_path: str) -> str | None:
+    import re
     name = os.path.basename(bp_path).lower()
-    if "1000bkt" in name:
-        cands = ("buckets_1000_v2.bkt", "buckets_1000.bkt")
-    elif "800bkt" in name:
-        cands = ("buckets_800_v2.bkt", "buckets_800.bkt")
-    elif "600bkt" in name:
-        cands = ("buckets_600_v2.bkt", "buckets_600.bkt")
-    elif "400bkt" in name:
-        cands = ("buckets_400_v2.bkt", "buckets_400_hu.bkt", "buckets_400.bkt")
-    elif "300bkt" in name:
-        cands = ("buckets_300_v2.bkt", "buckets_300.bkt")
-    elif "200bkt" in name:
-        cands = ("buckets_200_deep.bkt", "buckets_200.bkt")
-    elif "desktop_deep" in name:
-        cands = ("buckets_100.bkt", "buckets_200_deep.bkt", "buckets_200.bkt")
+    m = re.search(r"(\d+)bkt", name)
+    cands: list[str] = []
+    if m:
+        n = int(m.group(1))
+        cands.extend([f"buckets_{n}_v2.bkt", f"buckets_{n}_deep.bkt", f"buckets_{n}_hu.bkt", f"buckets_{n}.bkt"])
+    if "desktop_deep" in name:
+        cands.extend(["buckets_100.bkt", "buckets_200_deep.bkt", "buckets_200.bkt"])
     elif "lean" in name:
-        cands = ("buckets_200.bkt", "buckets_200_deep.bkt")
-    else:
-        cands = (
-            "buckets_800_v2.bkt",
-            "buckets_600_v2.bkt",
-            "buckets_400_v2.bkt",
-            "buckets_300_v2.bkt",
-            "buckets_200_deep.bkt",
-            "buckets_200.bkt",
-            "buckets_100.bkt",
-        )
+        cands.extend(["buckets_200.bkt", "buckets_200_deep.bkt"])
+    cands.extend([
+        "buckets_1200_v2.bkt",
+        "buckets_1000_v2.bkt",
+        "buckets_800_v2.bkt",
+        "buckets_600_v2.bkt",
+        "buckets_400_v2.bkt",
+        "buckets_300_v2.bkt",
+        "buckets_200_v2.bkt",
+        "buckets_200_deep.bkt",
+        "buckets_200.bkt",
+        "buckets_100.bkt",
+    ])
     for fn in cands:
         p = os.path.join(DATA_DIR, fn)
         if os.path.isfile(p):
@@ -244,6 +240,7 @@ def find_best_blueprint(
         return bp_override, bkt_override or _infer_buckets_for_bp(bp_override)
 
     preferred = (
+        ("bp_n6_s100_cash_5w_server_1200bkt.bp", "buckets_1200_v2.bkt"),
         ("bp_n6_s100_cash_5w_server_800bkt.bp", "buckets_800_v2.bkt"),
         ("bp_n6_s100_cash_server_max_800bkt.bp", "buckets_800_v2.bkt"),
         ("bp_n8_s100_cash_5w_server_400bkt.bp", "buckets_400_v2.bkt"),
@@ -297,12 +294,21 @@ def read_blueprint_header(bp_path: str) -> dict[str, Any] | None:
     is_mtt = (ante_bb > 0.0) or ("mtt" in fn_l) or ("mtt" in preset)
     is_cash = (not is_mtt) or (rake_pct > 0.0) or ("cash" in fn_l) or ("cash" in preset) or ("hu200" in preset)
     mode = "mtt" if (is_mtt and not ("cash" in fn_l or "cash" in preset or rake_pct > 0.0)) else ("cash" if is_cash else "mtt")
-    profile = "exploit" if ("exploit" in fn_l or "soft_pool" in fn_l or "limp_station" in fn_l) else "gto"
+    if "limp_station" in fn_l or "station" in fn_l:
+        profile = "exploit"
+        subprofile = "limp_station"
+    elif "exploit" in fn_l or "soft_pool" in fn_l:
+        profile = "exploit"
+        subprofile = "soft_pool"
+    else:
+        profile = "gto"
+        subprofile = "gto"
     return {
         "path": os.path.abspath(bp_path),
         "buckets_file": _infer_buckets_for_bp(bp_path),
         "mode": mode,
         "profile": profile,
+        "subprofile": subprofile,
         "num_players": int(cfg.get("num_players") or 6),
         "stack_bb": float(cfg.get("stack_bb") or 100.0),
         "ante_bb": ante_bb,
@@ -371,7 +377,13 @@ class BlueprintRegistry:
     ) -> dict[str, Any] | None:
         """Select the strongest available `.bp` matching `(mode, profile, seats, stack, rake, limp, mw)`."""
         want_mode = "mtt" if str(mode).lower() in ("mtt", "tournament", "tourney") else "cash"
-        want_prof = "exploit" if str(profile).lower() in ("exploit", "soft_pool", "limp_station") else "gto"
+        p_low = str(profile).lower()
+        if p_low in ("station", "limp_station", "fish"):
+            want_prof, want_sub = "exploit", "limp_station"
+        elif p_low in ("exploit", "soft_pool", "soft"):
+            want_prof, want_sub = "exploit", "soft_pool"
+        else:
+            want_prof, want_sub = "gto", "gto"
         want_r0 = (rake_pct is not None and float(rake_pct) <= 1e-6) or want_mode == "mtt"
 
         with self._lock:
@@ -380,7 +392,13 @@ class BlueprintRegistry:
             return None
 
         def _score(e: dict[str, Any]) -> tuple:
-            prof_miss = 0 if e["profile"] == want_prof else (2 if want_prof == "gto" else 1)
+            e_sub = e.get("subprofile") or e["profile"]
+            if e_sub == want_sub:
+                prof_miss = 0
+            elif e["profile"] == want_prof:
+                prof_miss = 1
+            else:
+                prof_miss = 3 if want_prof == "gto" else 2
             mode_miss = 0 if e["mode"] == want_mode else 1
             # For Cash, prefer matching unraked (r0) vs raked (5%/3bb) regime
             e_is_r0 = e["rake_pct"] <= 1e-6
@@ -498,6 +516,7 @@ def find_best_turn_net(turn_net_path: str | None = None) -> str | None:
         return override
 
     preferred = (
+        "turn_valuenet_server_ultra.tvn",
         "turn_valuenet_server_max.tvn",
         "turn_valuenet_local_max.tvn",
         "turn_valuenet_local_v1.tvn",

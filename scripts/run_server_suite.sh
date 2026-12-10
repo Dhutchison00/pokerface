@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
-# Master Turnkey Cloud Server Training Suite for solver_v2 (All 4 Complete Profiles)
+# Master Turnkey Cloud Server Training Suite for solver_v2 (All 4+ Complete Profiles)
 #
 # Profiles covered (every profile supports 2 -> 8 players & up to 5-way native postflop):
 #   1. Cash GTO     (raked 5%/3bb 2m/6m/8m + unraked r0 6m for OpenPoker.ai)
 #   2. Cash Exploit (--opp-profile soft_pool --opp-mix 0.50, --limp all, raked + r0 OpenPoker.ai)
 #   3. MTT GTO      (0% rake, 0.125bb ante, 8m 10-300bb + native 4m, 3m & 2m Final Table)
 #   4. MTT Exploit  (--opp-profile soft_pool --opp-mix 0.50, --limp all, 8m + native 4m/3m/2m FT)
+#   5. Bonus (all_ultra): Cash Station (--opp-profile limp_station --opp-mix 0.70 for ultra-soft tables)
 #
-# Hardware target:
-#   64-128 vCPU AMD EPYC/Xeon, 128 GB RAM (peak train RAM <= 61 GB!), 450-500 GB NVMe SSD.
-#   Every produced `.bp` fits cleanly on a 32 GB local desktop (<= 17.3 GB) via BlueprintRegistry.
+# Modes:
+#   Standard (64-128 vCPU, 128 GB RAM, sequential, ~160 GB total .bp):
+#     ./scripts/run_server_suite.sh phase0        [THREADS]
+#     ./scripts/run_server_suite.sh cash_gto      [THREADS]
+#     ./scripts/run_server_suite.sh cash_exploit  [THREADS]
+#     ./scripts/run_server_suite.sh mtt_gto       [THREADS]
+#     ./scripts/run_server_suite.sh mtt_exploit   [THREADS]
+#     ./scripts/run_server_suite.sh all           [THREADS]
 #
-# Usage:
-#   ./scripts/run_server_suite.sh phase0        [THREADS]  # TurnValueNet max (240k PBS) + all 4 HU (2m) profiles
-#   ./scripts/run_server_suite.sh cash_gto      [THREADS]  # Cash GTO 6m (r5c3 + r0) & 8m (10-300bb, 5-way)
-#   ./scripts/run_server_suite.sh cash_exploit  [THREADS]  # Cash Exploit 6m (r5c3 + r0) & 8m (20-300bb, 5-way)
-#   ./scripts/run_server_suite.sh mtt_gto       [THREADS]  # MTT GTO 8m (10-300bb) + native 4m & 3m FT
-#   ./scripts/run_server_suite.sh mtt_exploit   [THREADS]  # MTT Exploit 8m (10-200bb) + native 4m & 3m FT
-#   ./scripts/run_server_suite.sh all           [THREADS]  # Full end-to-end suite (resumable!)
+#   Ultra (128 physical OCPUs / 256 threads, 2 TB RAM, NUMA-pinned parallel pool + /dev/shm snaps):
+#     ./scripts/run_server_suite.sh all_ultra     [THREADS]  # Runs EVERYTHING end-to-end!
+#     ./scripts/run_server_suite.sh ultra_tvn     [THREADS]  # Only 2-round 640k-PBS TurnValueNet Ultra
+#     ./scripts/run_server_suite.sh ultra_bps     [THREADS]  # Only NUMA-parallel Ultra blueprints
 #
 # Crash / spot-instance safe:
 #   - Completed `.bp` files are skipped automatically (set FORCE=1 to retrain).
-#   - Interrupted runs resume seamlessly from `.ckpt`.
-#   - Temporary snapshot directories are deleted immediately after streaming merge.
-#   - Companion preflop `.npz` charts are auto-exported when `python3` is available.
+#   - Interrupted runs resume seamlessly from persistent NVMe `.ckpt` checkpoints.
+#   - Temporary snapshots use `/dev/shm` RAM disk when free space permits and are deleted after merge.
+#   - Companion preflop `.npz` charts are auto-exported when `python3` + `numpy` are available.
+#   - Every finished `.bp` stays <= 17.3 GB so it loads cleanly on a 32 GB desktop via BlueprintRegistry.
 
 set -euo pipefail
 
@@ -34,9 +38,15 @@ PHASE="${1:-all}"
 THREADS="${2:-$(nproc 2>/dev/null || echo 64)}"
 DATA_DIR="${DATA_DIR:-$ROOT_DIR/data/solver_v2}"
 SNAP_ROOT="${SNAP_ROOT:-$DATA_DIR/snaps_suite_tmp}"
+LOG_DIR="${LOG_DIR:-$DATA_DIR/logs_suite}"
 FORCE="${FORCE:-0}"
 OPP_MIX="${OPP_MIX:-0.50}"
-mkdir -p "$DATA_DIR" "$SNAP_ROOT"
+STATION_MIX="${STATION_MIX:-0.70}"
+INCLUDE_STATION="${INCLUDE_STATION:-1}"
+ULTRA_WORKERS="${ULTRA_WORKERS:-}"
+ULTRA_SNAPS="${ULTRA_SNAPS:-12}"
+MAX_LIVE_GB="${MAX_LIVE_GB:-18.0}"
+mkdir -p "$DATA_DIR" "$SNAP_ROOT" "$LOG_DIR"
 
 BIN="$ROOT_DIR/solver_v2/target/release/solver_v2"
 
@@ -49,16 +59,18 @@ build_native_binary() {
 ensure_buckets_v2() {
     local bkt_count="$1"
     local samples="$2"
+    local km_iters="${3:-30}"
+    local bkt_threads="${4:-$THREADS}"
     local bkt_path="$DATA_DIR/buckets_${bkt_count}_v2.bkt"
     if [[ -f "$bkt_path" ]]; then
         echo "[suite] Reusing SV2BKT02 buckets: $bkt_path"
     else
-        echo "[suite] Building SV2BKT02 buckets (${bkt_count}, ${samples} samples/street, ${THREADS} threads)..."
+        echo "[suite] Building SV2BKT02 buckets (${bkt_count}, ${samples} samples/street, ${km_iters} iters, ${bkt_threads} threads)..."
         "$BIN" build-buckets \
             --buckets "$bkt_count" \
             --samples "$samples" \
-            --kmeans-iters 30 \
-            --threads "$THREADS" \
+            --kmeans-iters "$km_iters" \
+            --threads "$bkt_threads" \
             --out "$bkt_path"
     fi
 }
@@ -83,7 +95,25 @@ check_ram_headroom() {
     fi
 }
 
-# train_bp PRESET STACK BUCKETS ITERS OUT_NAME OPP_PROFILE EXTRA_ARGS...
+pick_snap_root() {
+    local snaps_count="$1"
+    local est_live_gb="$2"
+    local need_shm_gb
+    need_shm_gb="$(awk -v s="$snaps_count" -v g="$est_live_gb" 'BEGIN { printf "%d", (s * g) + 64 }')"
+    if [[ -d /dev/shm ]] && command -v df >/dev/null 2>&1; then
+        local shm_free_gb
+        shm_free_gb="$(df -BG --output=avail /dev/shm 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
+        if [[ -n "$shm_free_gb" && "$shm_free_gb" -ge "$need_shm_gb" ]]; then
+            echo "/dev/shm/solver_v2_snaps"
+            return 0
+        fi
+    fi
+    echo "$SNAP_ROOT"
+}
+
+# train_bp PRESET STACK BUCKETS ITERS OUT_NAME OPP_PROFILE [EXTRA_ARGS...]
+# Honors optional env overrides for NUMA-parallel workers:
+#   JOB_THREADS, JOB_SNAPS, JOB_OPP_MIX, NUMA_PREFIX
 train_bp() {
     local preset="$1"
     local stack="$2"
@@ -94,10 +124,20 @@ train_bp() {
     shift 6
     local extra_args=("$@")
 
+    local run_threads="${JOB_THREADS:-$THREADS}"
+    local run_snaps="${JOB_SNAPS:-8}"
+    local run_mix="${JOB_OPP_MIX:-}"
+    if [[ -z "$run_mix" ]]; then
+        if [[ "$opp_prof" == "limp_station" ]]; then
+            run_mix="$STATION_MIX"
+        else
+            run_mix="$OPP_MIX"
+        fi
+    fi
+
     local bkt_path="$DATA_DIR/buckets_${bkt_count}_v2.bkt"
     local out_bp="$DATA_DIR/${out_name}.bp"
     local ckpt_path="$DATA_DIR/${out_name}.ckpt"
-    local snap_dir="$SNAP_ROOT/${out_name}"
 
     if [[ -f "$out_bp" && "$FORCE" != "1" ]]; then
         echo "[suite] SKIP already finished blueprint: $out_bp"
@@ -111,12 +151,36 @@ train_bp() {
 
     echo ""
     echo "========================================================================"
-    echo "[suite] TARGET: ${out_name} | preset=${preset} stack=${stack}bb bkt=${bkt_count} iters=${iters} opp=${opp_prof}"
+    echo "[suite] TARGET: ${out_name} | preset=${preset} stack=${stack}bb bkt=${bkt_count} iters=${iters} opp=${opp_prof}@${run_mix} threads=${run_threads} snaps=${run_snaps}"
     echo "========================================================================"
-    check_ram_headroom "$preset" "$stack" "$bkt_count" "${extra_args[@]}"
-    ensure_buckets_v2 "$bkt_count" "$bkt_samples"
+    local est_json
+    est_json="$("$BIN" estimate --preset "$preset" --stack "$stack" --buckets "$bkt_count" "${extra_args[@]}")"
+    echo "[suite] Estimate: $est_json"
+    local est_live_gb
+    est_live_gb="$(echo "$est_json" | sed -n 's/.*"inference_ram_gb":\([0-9.]*\).*/\1/p')"
+    est_live_gb="${est_live_gb:-16}"
+    if awk -v live="$est_live_gb" -v cap="$MAX_LIVE_GB" 'BEGIN { exit !(live > cap) }'; then
+        echo "[suite] ERROR: Target '${out_name}' live .bp (${est_live_gb} GB) exceeds local desktop cap MAX_LIVE_GB=${MAX_LIVE_GB} GB!" >&2
+        exit 1
+    fi
+    if command -v free >/dev/null 2>&1; then
+        local avail_gb need_gb
+        avail_gb="$(free -g | awk '/^Mem:/ {print $2}')"
+        need_gb="$(echo "$est_json" | sed -n 's/.*"training_ram_gb":\([0-9.]*\).*/\1/p' | awk '{printf "%d", $1 + 8}')"
+        if [[ -n "$need_gb" && "$avail_gb" -lt "$need_gb" ]]; then
+            echo "[suite] ERROR: Target '${out_name}' needs ~${need_gb} GB RAM, host has ${avail_gb} GB." >&2
+            exit 1
+        fi
+    fi
 
+    ensure_buckets_v2 "$bkt_count" "$bkt_samples" 30 "$run_threads"
+
+    local snap_base
+    snap_base="$(pick_snap_root "$run_snaps" "$est_live_gb")"
+    local snap_dir="$snap_base/${out_name}"
     mkdir -p "$snap_dir"
+    echo "[suite] Snapshot dir: $snap_dir (snaps=${run_snaps})"
+
     local resume_args=()
     if [[ -f "$ckpt_path" ]]; then
         echo "[suite] Found checkpoint — RESUMING from $ckpt_path"
@@ -125,37 +189,43 @@ train_bp() {
 
     local opp_args=()
     if [[ "$opp_prof" != "gto" ]]; then
-        opp_args=(--opp-profile "$opp_prof" --opp-mix "$OPP_MIX")
+        opp_args=(--opp-profile "$opp_prof" --opp-mix "$run_mix")
     fi
 
     local ckpt_every=$((iters / 10))
     if [[ "$ckpt_every" -lt 100000000 ]]; then
         ckpt_every=100000000
     fi
-    if [[ "$ckpt_every" -gt 250000000 ]]; then
-        ckpt_every=250000000
+    if [[ "$ckpt_every" -gt 400000000 ]]; then
+        ckpt_every=400000000
     fi
 
-    "$BIN" train \
+    local numa_cmd=()
+    if [[ -n "${NUMA_PREFIX:-}" ]]; then
+        # shellcheck disable=SC2206
+        numa_cmd=(${NUMA_PREFIX})
+    fi
+
+    "${numa_cmd[@]}" "$BIN" train \
         --preset "$preset" \
         --stack "$stack" \
         --buckets "$bkt_count" \
         --buckets-file "$bkt_path" \
         --iters "$iters" \
-        --threads "$THREADS" \
+        --threads "$run_threads" \
         --batch 500000 \
         --discount-every 1000000 \
         --prune-warmup 5000000 \
         --ckpt "$ckpt_path" \
         --ckpt-every "$ckpt_every" \
         --snap-dir "$snap_dir" \
-        --snaps 8 \
+        --snaps "$run_snaps" \
         "${opp_args[@]}" \
         "${extra_args[@]}" \
         "${resume_args[@]}" \
         --out "$out_bp"
 
-    echo "[suite] Cleaning temporary snapshots & checkpoint to preserve NVMe disk..."
+    echo "[suite] Cleaning temporary snapshots & checkpoint..."
     rm -rf "$snap_dir" "$ckpt_path"
 
     if command -v sha256sum >/dev/null 2>&1; then
@@ -166,7 +236,7 @@ train_bp() {
     if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" 2>/dev/null; then
         local exp_opp_args=()
         if [[ "$opp_prof" != "gto" ]]; then
-            exp_opp_args=(--opp-profile "$opp_prof" --opp-mix "$OPP_MIX")
+            exp_opp_args=(--opp-profile "$opp_prof" --opp-mix "$run_mix")
         fi
         python3 -m preflop_hud.solver_v2 export-charts \
             --blueprint "$out_bp" \
@@ -180,6 +250,9 @@ train_bp() {
     echo "[suite] DONE: $out_bp"
 }
 
+# ==============================================================================
+# Standard 128 GB RAM Sequential Phases (`phase0`, `cash_gto`, `cash_exploit`, `mtt_gto`, `mtt_exploit`, `all`)
+# ==============================================================================
 run_phase0() {
     echo ">>> PHASE 0: Shared Neural TurnValueNet max (240k PBSs) + All 4 HU (2-Max) Profiles"
     if [[ ! -f "$DATA_DIR/turn_valuenet_server_max.tvn" || "$FORCE" == "1" ]]; then
@@ -188,74 +261,47 @@ run_phase0() {
         echo "[suite] SKIP already finished TurnValueNet: $DATA_DIR/turn_valuenet_server_max.tvn"
     fi
 
-    # 1. Cash GTO HU (100bb + 200bb, 1000 bkt)
     train_bp "hu200_server_max" 200 1000 5000000000 "bp_n2_s200_hu200_server_max_1000bkt" "gto"
     train_bp "hu200_server_max" 100 1000 3000000000 "bp_n2_s100_hu200_server_max_1000bkt" "gto"
-
-    # 2. Cash Exploit HU (100bb + 200bb, 600 bkt)
-    train_bp "hu200_multi" 200 600 2500000000 "bp_n2_s200_hu_cash_exploit_600bkt" "soft_pool"
-    train_bp "hu200_multi" 100 600 2000000000 "bp_n2_s100_hu_cash_exploit_600bkt" "soft_pool"
-
-    # 3. MTT GTO HU (20, 40, 100bb, 600 bkt)
+    train_bp "hu200_multi"      200 600  2500000000 "bp_n2_s200_hu_cash_exploit_600bkt"  "soft_pool"
+    train_bp "hu200_multi"      100 600  2000000000 "bp_n2_s100_hu_cash_exploit_600bkt"  "soft_pool"
     for st in 20 40 100; do
-        train_bp "hu_mtt_server" "$st" 600 2000000000 "bp_n2_s${st}_hu_mtt_server_600bkt" "gto"
-    done
-
-    # 4. MTT Exploit HU (20, 40, 100bb, 600 bkt)
-    for st in 20 40 100; do
+        train_bp "hu_mtt_server" "$st" 600 2000000000 "bp_n2_s${st}_hu_mtt_server_600bkt"  "gto"
         train_bp "hu_mtt_server" "$st" 600 2000000000 "bp_n2_s${st}_hu_mtt_exploit_600bkt" "soft_pool"
     done
 }
 
 run_cash_gto() {
     echo ">>> PHASE 1: CASH GTO (6-Max r5c3 + OpenPoker r0, & 8-Max 10-300bb, TRUE 5-Way)"
-    # 6-Max Flagship GTO 100bb (800 bkt, 5-way, 19.3 GB train -> 5.1 GB live)
     train_bp "6max_cash_5w_server" 100 800 3000000000 "bp_n6_s100_cash_5w_server_800bkt" "gto"
-
-    # 6-Max Stack Ladder (20, 35, 50, 200, 300bb, 600 bkt, 5-way)
     for st in 20 35 50 200 300; do
         train_bp "6max_cash_clean_5w" "$st" 600 1500000000 "bp_n6_s${st}_cash_clean_5w_600bkt" "gto"
     done
-
-    # 6-Max Limp-All GTO (50, 100, 200, 300bb, 400 bkt, 5-way)
     for st in 50 100 200 300; do
         train_bp "6max_cash_limp_5w" "$st" 400 1500000000 "bp_n6_s${st}_cash_limp_5w_400bkt" "gto"
     done
-
-    # OpenPoker.ai Unraked (r0) 6-Max GTO (100bb flagship + 100/200bb limp-all)
     train_bp "6max_cash_5w_server" 100 800 2500000000 "bp_n6_s100_cash_5w_server_r0_800bkt" "gto" --rake-pct 0 --rake-cap 0
     for st in 100 200; do
         train_bp "6max_cash_limp_5w" "$st" 400 1500000000 "bp_n6_s${st}_cash_limp_5w_r0_400bkt" "gto" --rake-pct 0 --rake-cap 0
     done
-
-    # 8-Max Flagship GTO (10, 20, 35, 50, 100bb, 400 bkt, 5-way; peak 60.85 GB train -> 17.24 GB live)
     train_bp "8max_cash_5w_server" 10  400 1000000000 "bp_n8_s10_cash_5w_server_400bkt"  "gto"
     train_bp "8max_cash_5w_server" 20  400 1000000000 "bp_n8_s20_cash_5w_server_400bkt"  "gto"
     train_bp "8max_cash_5w_server" 35  400 1200000000 "bp_n8_s35_cash_5w_server_400bkt"  "gto"
     train_bp "8max_cash_5w_server" 50  400 2000000000 "bp_n8_s50_cash_5w_server_400bkt"  "gto"
     train_bp "8max_cash_5w_server" 100 400 3000000000 "bp_n8_s100_cash_5w_server_400bkt" "gto"
-
-    # 8-Max Deep GTO (200, 300bb, 400 bkt, 5-way; 16.2 / 20.1 GB train -> 4.5 / 5.6 GB live)
-    train_bp "8max_cash_deep_5w" 200 400 2000000000 "bp_n8_s200_cash_deep_5w_400bkt" "gto"
-    train_bp "8max_cash_deep_5w" 300 400 2000000000 "bp_n8_s300_cash_deep_5w_400bkt" "gto"
-
-    # 8-Max Limp-All GTO (100bb, 300 bkt, 5-way; 40.1 GB train -> 11.4 GB live)
-    train_bp "8max_cash_limp_5w" 100 300 1500000000 "bp_n8_s100_cash_limp_5w_300bkt" "gto"
+    train_bp "8max_cash_deep_5w"   200 400 2000000000 "bp_n8_s200_cash_deep_5w_400bkt"   "gto"
+    train_bp "8max_cash_deep_5w"   300 400 2000000000 "bp_n8_s300_cash_deep_5w_400bkt"   "gto"
+    train_bp "8max_cash_limp_5w"   100 300 1500000000 "bp_n8_s100_cash_limp_5w_300bkt"   "gto"
 }
 
 run_cash_exploit() {
     echo ">>> PHASE 2: CASH EXPLOIT (6-Max r5c3 + OpenPoker r0, & 8-Max 20-300bb, --limp all, 5-Way)"
-    # 6-Max Raked Cash Exploit (50, 100, 200, 300bb, 400 bkt)
     for st in 50 100 200 300; do
         train_bp "6max_cash_limp_5w" "$st" 400 1500000000 "bp_n6_s${st}_cash_limp_5w_exploit_400bkt" "soft_pool"
     done
-
-    # OpenPoker.ai Unraked (r0) 6-Max Cash Exploit (100, 200, 300bb, 400 bkt)
     for st in 100 200 300; do
         train_bp "6max_cash_limp_5w" "$st" 400 1500000000 "bp_n6_s${st}_cash_limp_5w_r0_exploit_400bkt" "soft_pool" --rake-pct 0 --rake-cap 0
     done
-
-    # 8-Max Raked Cash Exploit (20, 35, 50, 100bb @ 300 bkt; 200, 300bb @ 200 bkt; peak 55.7 GB train)
     for st in 20 35 50 100; do
         train_bp "8max_cash_limp_5w" "$st" 300 1500000000 "bp_n8_s${st}_cash_limp_5w_exploit_300bkt" "soft_pool"
     done
@@ -266,7 +312,6 @@ run_cash_exploit() {
 
 run_mtt_gto() {
     echo ">>> PHASE 3: MTT GTO (8-Max 10-300bb + Native 4-Max & 3-Max Final Table, 5-Way)"
-    # 8-Max MTT GTO (covers 8->5 handed via fold-prefix; 100bb uses 300 bkt -> 53.7 GB train / 15.2 GB live)
     train_bp "8max_mtt_5w_server" 10  400 1000000000 "bp_n8_s10_mtt_5w_server_400bkt"  "gto"
     train_bp "8max_mtt_5w_server" 20  400 1200000000 "bp_n8_s20_mtt_5w_server_400bkt"  "gto"
     train_bp "8max_mtt_5w_server" 35  400 1500000000 "bp_n8_s35_mtt_5w_server_400bkt"  "gto"
@@ -274,8 +319,6 @@ run_mtt_gto() {
     train_bp "8max_mtt_5w_server" 100 300 2500000000 "bp_n8_s100_mtt_5w_server_300bkt" "gto"
     train_bp "8max_mtt_5w_server" 200 400 2000000000 "bp_n8_s200_mtt_5w_server_400bkt" "gto"
     train_bp "8max_mtt_5w_server" 300 400 2000000000 "bp_n8_s300_mtt_5w_server_400bkt" "gto"
-
-    # Native 4-Max & 3-Max Final Table MTT GTO (10, 20, 35, 50bb, 600 bkt, < 1.2 GB RAM each!)
     for st in 10 20 35 50; do
         train_bp "4max_mtt_server" "$st" 600 1500000000 "bp_n4_s${st}_mtt_server_600bkt" "gto"
         train_bp "3max_mtt_server" "$st" 600 1500000000 "bp_n3_s${st}_mtt_server_600bkt" "gto"
@@ -288,11 +331,306 @@ run_mtt_exploit() {
         train_bp "8max_mtt_limp_5w" "$st" 300 1500000000 "bp_n8_s${st}_mtt_limp_5w_exploit_300bkt" "soft_pool"
     done
     train_bp "8max_mtt_limp_5w" 200 200 1500000000 "bp_n8_s200_mtt_limp_5w_exploit_200bkt" "soft_pool"
-
     for st in 10 20 35 50; do
         train_bp "4max_mtt_server" "$st" 600 1500000000 "bp_n4_s${st}_mtt_server_exploit_600bkt" "soft_pool"
         train_bp "3max_mtt_server" "$st" 600 1500000000 "bp_n3_s${st}_mtt_server_exploit_600bkt" "soft_pool"
     done
+}
+
+# ==============================================================================
+# ULTRA 256-Thread / 2 TB RAM NUMA-Parallel Suite (`all_ultra`, `ultra_tvn`, `ultra_bps`)
+# ==============================================================================
+run_ultra_tvn() {
+    echo ""
+    echo "========================================================================"
+    echo ">>> ULTRA STAGE 0: 2-Round ReBeL TurnValueNet ULTRA (640k PBSs, B=256, H=1024 L=4)"
+    echo "========================================================================"
+    if [[ ! -f "$DATA_DIR/turn_valuenet_server_ultra.tvn" || "$FORCE" == "1" ]]; then
+        "$ROOT_DIR/scripts/train_turn_valuenet_server.sh" ultra "$THREADS"
+    else
+        echo "[suite] SKIP already finished TurnValueNet Ultra: $DATA_DIR/turn_valuenet_server_ultra.tvn"
+    fi
+}
+
+detect_numa_nodes() {
+    if command -v numactl >/dev/null 2>&1; then
+        local n
+        n="$(numactl --hardware 2>/dev/null | awk '/^available:/ {print $2}' || echo 1)"
+        echo "${n:-1}"
+    else
+        echo 1
+    fi
+}
+
+numa_prefix_for_slot() {
+    local slot="$1"
+    local workers="$2"
+    local numa_nodes="$3"
+    if [[ "$numa_nodes" -le 1 ]] || ! command -v numactl >/dev/null 2>&1; then
+        echo ""
+        return 0
+    fi
+    if [[ "$numa_nodes" -ge "$workers" ]]; then
+        # Group contiguous NUMA domains per worker (e.g. 8 NUMA / 4 workers -> 0,1 | 2,3 | 4,5 | 6,7)
+        local per=$((numa_nodes / workers))
+        local start=$((slot * per))
+        local end=$((start + per - 1))
+        if [[ "$per" -eq 1 ]]; then
+            echo "numactl --cpunodebind=${start} --membind=${start}"
+        else
+            echo "numactl --cpunodebind=${start}-${end} --membind=${start}-${end}"
+        fi
+    else
+        local node=$((slot % numa_nodes))
+        echo "numactl --cpunodebind=${node} --membind=${node}"
+    fi
+}
+
+run_ultra_blueprints() {
+    local numa_nodes
+    numa_nodes="$(detect_numa_nodes)"
+
+    # Default: 4 parallel NUMA-pinned workers (64 threads each on a 256-thread box).
+    # Keeps peak RAM well under ~400 GB / 2,048 GB and eliminates cross-socket atomic contention!
+    local workers="${ULTRA_WORKERS}"
+    if [[ -z "$workers" ]]; then
+        if [[ "$THREADS" -ge 192 ]]; then
+            workers=4
+        elif [[ "$THREADS" -ge 96 ]]; then
+            workers=3
+        elif [[ "$THREADS" -ge 48 ]]; then
+            workers=2
+        else
+            workers=1
+        fi
+    fi
+    local job_threads=$((THREADS / workers))
+    if [[ "$job_threads" -lt 8 ]]; then
+        job_threads=8
+    fi
+
+    echo ""
+    echo "========================================================================"
+    echo ">>> ULTRA BLUEPRINTS: ${workers} parallel workers x ${job_threads} threads | NUMA nodes=${numa_nodes} | snaps=${ULTRA_SNAPS}"
+    echo ">>> Pre-building high-precision SV2BKT02 bucket abstractions (500k samples, 50 iters) using all ${THREADS} threads..."
+    echo "========================================================================"
+    for bkt in 200 300 400 600 800 1000 1200; do
+        ensure_buckets_v2 "$bkt" 500000 50 "$THREADS"
+    done
+
+    # Ordered largest/highest-priority first so heavy jobs overlap cleanly with zero tail stragglers!
+    # Format per entry: "PRESET|STACK|BUCKETS|ITERS|OUT_NAME|OPP_PROFILE|EXTRA_ARGS"
+    local JOBS=(
+        # --- Flagship Heavy 8-Max & 6-Max (start first to maximize parallel overlap!) ---
+        "8max_cash_5w_server|100|400|6000000000|bp_n8_s100_cash_5w_server_400bkt|gto|"
+        "8max_mtt_5w_server|100|300|6000000000|bp_n8_s100_mtt_5w_server_300bkt|gto|"
+        "6max_cash_5w_server|100|1200|6000000000|bp_n6_s100_cash_5w_server_1200bkt|gto|"
+        "6max_cash_5w_server|100|1200|5000000000|bp_n6_s100_cash_5w_server_r0_1200bkt|gto|--rake-pct 0 --rake-cap 0"
+
+        # --- 8-Max Deep GTO (200-300bb @ 800 bkt) & 8-Max Limp-All Exploit (100-300bb) ---
+        "8max_cash_deep_5w|300|800|5000000000|bp_n8_s300_cash_deep_5w_800bkt|gto|"
+        "8max_cash_deep_5w|200|800|5000000000|bp_n8_s200_cash_deep_5w_800bkt|gto|"
+        "8max_cash_limp_5w|300|200|4000000000|bp_n8_s300_cash_limp_5w_exploit_200bkt|soft_pool|"
+        "8max_cash_limp_5w|200|200|4000000000|bp_n8_s200_cash_limp_5w_exploit_200bkt|soft_pool|"
+        "8max_cash_limp_5w|100|300|4000000000|bp_n8_s100_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|200|200|4000000000|bp_n8_s200_mtt_limp_5w_exploit_200bkt|soft_pool|"
+        "8max_mtt_limp_5w|100|300|4000000000|bp_n8_s100_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|200|200|4000000000|bp_n8_s200_cash_limp_5w_200bkt|gto|"
+        "8max_cash_limp_5w|100|300|4000000000|bp_n8_s100_cash_limp_5w_300bkt|gto|"
+
+        # --- 6-Max Cash Limp-All (GTO + Exploit, Raked + OpenPoker r0, 600 bkt @ 50-200bb, 400 bkt @ 300bb) ---
+        "6max_cash_limp_5w|300|400|4000000000|bp_n6_s300_cash_limp_5w_400bkt|gto|"
+        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_600bkt|gto|"
+        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_600bkt|gto|"
+        "6max_cash_limp_5w|50|600|4000000000|bp_n6_s50_cash_limp_5w_600bkt|gto|"
+        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_r0_600bkt|gto|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_r0_600bkt|gto|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|300|400|4000000000|bp_n6_s300_cash_limp_5w_exploit_400bkt|soft_pool|"
+        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_exploit_600bkt|soft_pool|"
+        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_exploit_600bkt|soft_pool|"
+        "6max_cash_limp_5w|50|600|4000000000|bp_n6_s50_cash_limp_5w_exploit_600bkt|soft_pool|"
+        "6max_cash_limp_5w|300|400|4000000000|bp_n6_s300_cash_limp_5w_r0_exploit_400bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|50|600|4000000000|bp_n6_s50_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+
+        # --- 8-Max MTT GTO (10-50, 200-300bb @ 800 bkt) & 8-Max Cash GTO (10-50bb @ 600 bkt) ---
+        "8max_mtt_5w_server|300|800|5000000000|bp_n8_s300_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|200|800|5000000000|bp_n8_s200_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|50|800|5000000000|bp_n8_s50_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|35|800|4000000000|bp_n8_s35_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|20|800|3000000000|bp_n8_s20_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|10|800|3000000000|bp_n8_s10_mtt_5w_server_800bkt|gto|"
+        "8max_cash_5w_server|50|600|5000000000|bp_n8_s50_cash_5w_server_600bkt|gto|"
+        "8max_cash_5w_server|35|600|4000000000|bp_n8_s35_cash_5w_server_600bkt|gto|"
+        "8max_cash_5w_server|20|600|3000000000|bp_n8_s20_cash_5w_server_600bkt|gto|"
+        "8max_cash_5w_server|10|600|3000000000|bp_n8_s10_cash_5w_server_600bkt|gto|"
+
+        # --- 8-Max Cash & MTT Limp Exploit Mid/Short Stacks (10-50bb) ---
+        "8max_cash_limp_5w|50|300|4000000000|bp_n8_s50_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|35|300|3500000000|bp_n8_s35_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|20|300|3000000000|bp_n8_s20_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|50|300|4000000000|bp_n8_s50_cash_limp_5w_300bkt|gto|"
+        "8max_mtt_limp_5w|50|300|4000000000|bp_n8_s50_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|35|300|3500000000|bp_n8_s35_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|20|300|3000000000|bp_n8_s20_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|10|300|2500000000|bp_n8_s10_mtt_limp_5w_exploit_300bkt|soft_pool|"
+
+        # --- 6-Max Clean GTO Stack Ladder (20-300bb @ 1000 bkt) ---
+        "6max_cash_clean_5w|300|1000|4000000000|bp_n6_s300_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|200|1000|4000000000|bp_n6_s200_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|50|1000|4000000000|bp_n6_s50_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|35|1000|3500000000|bp_n6_s35_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|20|1000|3000000000|bp_n6_s20_cash_clean_5w_1000bkt|gto|"
+
+        # --- Native 4-Max & 3-Max Final Table MTT (GTO + Exploit, 1000 bkt, < 0.8 GB each!) ---
+        "4max_mtt_server|50|1000|4000000000|bp_n4_s50_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|35|1000|4000000000|bp_n4_s35_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|20|1000|3500000000|bp_n4_s20_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|10|1000|3000000000|bp_n4_s10_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|50|1000|4000000000|bp_n4_s50_mtt_server_exploit_1000bkt|soft_pool|"
+        "4max_mtt_server|35|1000|4000000000|bp_n4_s35_mtt_server_exploit_1000bkt|soft_pool|"
+        "4max_mtt_server|20|1000|3500000000|bp_n4_s20_mtt_server_exploit_1000bkt|soft_pool|"
+        "4max_mtt_server|10|1000|3000000000|bp_n4_s10_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|50|1000|4000000000|bp_n3_s50_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|35|1000|4000000000|bp_n3_s35_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|20|1000|3500000000|bp_n3_s20_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|10|1000|3000000000|bp_n3_s10_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|50|1000|4000000000|bp_n3_s50_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|35|1000|4000000000|bp_n3_s35_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|20|1000|3500000000|bp_n3_s20_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|10|1000|3000000000|bp_n3_s10_mtt_server_exploit_1000bkt|soft_pool|"
+
+        # --- All 4 HU (2-Max) Profiles (10B/6B/4B deals, < 0.4 GB each!) ---
+        "hu200_server_max|200|1000|10000000000|bp_n2_s200_hu200_server_max_1000bkt|gto|"
+        "hu200_server_max|100|1000|6000000000|bp_n2_s100_hu200_server_max_1000bkt|gto|"
+        "hu200_multi|200|800|5000000000|bp_n2_s200_hu_cash_exploit_800bkt|soft_pool|"
+        "hu200_multi|100|800|4000000000|bp_n2_s100_hu_cash_exploit_800bkt|soft_pool|"
+        "hu_mtt_server|100|800|4000000000|bp_n2_s100_hu_mtt_server_800bkt|gto|"
+        "hu_mtt_server|40|800|4000000000|bp_n2_s40_hu_mtt_server_800bkt|gto|"
+        "hu_mtt_server|20|800|4000000000|bp_n2_s20_hu_mtt_server_800bkt|gto|"
+        "hu_mtt_server|100|800|4000000000|bp_n2_s100_hu_mtt_exploit_800bkt|soft_pool|"
+        "hu_mtt_server|40|800|4000000000|bp_n2_s40_hu_mtt_exploit_800bkt|soft_pool|"
+        "hu_mtt_server|20|800|4000000000|bp_n2_s20_hu_mtt_exploit_800bkt|soft_pool|"
+    )
+
+    if [[ "$INCLUDE_STATION" == "1" ]]; then
+        JOBS+=(
+            # --- Bonus Heavy-Fish Station Profile (`limp_station @ 0.70`) ---
+            "6max_cash_limp_5w|100|600|3500000000|bp_n6_s100_cash_limp_5w_station_600bkt|limp_station|"
+            "6max_cash_limp_5w|200|600|3500000000|bp_n6_s200_cash_limp_5w_station_600bkt|limp_station|"
+            "6max_cash_limp_5w|100|600|3500000000|bp_n6_s100_cash_limp_5w_r0_station_600bkt|limp_station|--rake-pct 0 --rake-cap 0"
+            "6max_cash_limp_5w|200|600|3500000000|bp_n6_s200_cash_limp_5w_r0_station_600bkt|limp_station|--rake-pct 0 --rake-cap 0"
+            "8max_cash_limp_5w|100|300|3500000000|bp_n8_s100_cash_limp_5w_station_300bkt|limp_station|"
+        )
+    fi
+
+    local total_jobs="${#JOBS[@]}"
+    local -a SLOT_PIDS=()
+    local -a SLOT_NAMES=()
+    local -a SLOT_START=()
+    local s
+    for ((s = 0; s < workers; s++)); do
+        SLOT_PIDS[s]=""
+        SLOT_NAMES[s]=""
+        SLOT_START[s]=0
+    done
+
+    local failed=0
+    local completed=0
+    local skipped=0
+
+    reap_finished_slots() {
+        local i pid rc dt
+        for ((i = 0; i < workers; i++)); do
+            pid="${SLOT_PIDS[i]}"
+            if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+                set +e
+                wait "$pid"
+                rc=$?
+                set -e
+                dt=$(( $(date +%s) - SLOT_START[i] ))
+                if [[ "$rc" -eq 0 ]]; then
+                    completed=$((completed + 1))
+                    echo "[ultra][slot ${i}] DONE  ${SLOT_NAMES[i]} (${dt}s) | progress=$((completed + skipped))/${total_jobs}"
+                else
+                    failed=$((failed + 1))
+                    echo "[ultra][slot ${i}] FAIL  ${SLOT_NAMES[i]} (rc=${rc}, ${dt}s) — check $LOG_DIR/${SLOT_NAMES[i]}.log" >&2
+                fi
+                SLOT_PIDS[i]=""
+                SLOT_NAMES[i]=""
+            fi
+        done
+    }
+
+    local FREE_SLOT=-1
+    find_free_slot() {
+        local i
+        while true; do
+            reap_finished_slots
+            for ((i = 0; i < workers; i++)); do
+                if [[ -z "${SLOT_PIDS[i]}" ]]; then
+                    FREE_SLOT="$i"
+                    return 0
+                fi
+            done
+            sleep 3
+        done
+    }
+
+    local job_spec preset stack bkt iters out_name opp_prof extra_str
+    for job_spec in "${JOBS[@]}"; do
+        IFS='|' read -r preset stack bkt iters out_name opp_prof extra_str <<< "$job_spec"
+        if [[ -f "$DATA_DIR/${out_name}.bp" && "$FORCE" != "1" ]]; then
+            skipped=$((skipped + 1))
+            echo "[ultra] SKIP  ${out_name} (already exists) | progress=$((completed + skipped))/${total_jobs}"
+            continue
+        fi
+
+        find_free_slot
+        local slot="$FREE_SLOT"
+        local numa_pfx
+        numa_pfx="$(numa_prefix_for_slot "$slot" "$workers" "$numa_nodes")"
+        local log_file="$LOG_DIR/${out_name}.log"
+
+        echo "[ultra][slot ${slot}] START ${out_name} (${preset} ${stack}bb ${bkt}bkt ${iters} iters, ${opp_prof}) | numa='${numa_pfx:-none}' | log=${log_file}"
+        (
+            export JOB_THREADS="$job_threads"
+            export JOB_SNAPS="$ULTRA_SNAPS"
+            export NUMA_PREFIX="$numa_pfx"
+            local extra_arr=()
+            if [[ -n "$extra_str" ]]; then
+                # shellcheck disable=SC2206
+                extra_arr=($extra_str)
+            fi
+            train_bp "$preset" "$stack" "$bkt" "$iters" "$out_name" "$opp_prof" "${extra_arr[@]}"
+        ) >"$log_file" 2>&1 &
+        SLOT_PIDS[slot]=$!
+        SLOT_NAMES[slot]="$out_name"
+        SLOT_START[slot]="$(date +%s)"
+    done
+
+    # Wait for all remaining active worker slots to finish
+    while true; do
+        reap_finished_slots
+        local any_alive=0
+        for ((s = 0; s < workers; s++)); do
+            if [[ -n "${SLOT_PIDS[s]}" ]]; then
+                any_alive=1
+            fi
+        done
+        if [[ "$any_alive" -eq 0 ]]; then
+            break
+        fi
+        sleep 3
+    done
+
+    echo ""
+    echo "[ultra] Blueprint pool summary: completed=${completed}, skipped=${skipped}, failed=${failed} (total=${total_jobs})"
+    if [[ "$failed" -gt 0 ]]; then
+        echo "[ultra] ERROR: ${failed} target(s) failed — inspect logs in $LOG_DIR and re-run to resume!" >&2
+        exit 1
+    fi
 }
 
 build_native_binary
@@ -310,8 +648,18 @@ case "$PHASE" in
         run_mtt_gto
         run_mtt_exploit
         ;;
+    ultra_tvn)
+        run_ultra_tvn
+        ;;
+    ultra_bps)
+        run_ultra_blueprints
+        ;;
+    all_ultra)
+        run_ultra_tvn
+        run_ultra_blueprints
+        ;;
     *)
-        echo "Usage: $0 {phase0|cash_gto|cash_exploit|mtt_gto|mtt_exploit|all} [THREADS]" >&2
+        echo "Usage: $0 {phase0|cash_gto|cash_exploit|mtt_gto|mtt_exploit|all|ultra_tvn|ultra_bps|all_ultra} [THREADS]" >&2
         exit 2
         ;;
 esac
@@ -320,7 +668,7 @@ echo ""
 echo "========================================================================"
 echo "[suite] PHASE '${PHASE}' COMPLETE!"
 echo "[suite] Transfer finished artifacts back to your local desktop:"
-echo "  scp user@server:$DATA_DIR/turn_valuenet_server_max.tvn data/solver_v2/"
+echo "  scp user@server:$DATA_DIR/turn_valuenet_server_*.tvn data/solver_v2/"
 echo "  scp user@server:$DATA_DIR/buckets_*_v2.bkt data/solver_v2/"
 echo "  scp user@server:$DATA_DIR/bp_*.bp data/solver_v2/"
 echo "  scp user@server:$DATA_DIR/bp_*_preflop.npz data/solver_v2/"
