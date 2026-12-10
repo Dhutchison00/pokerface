@@ -210,6 +210,7 @@ def _infer_buckets_for_bp(bp_path: str) -> str | None:
     elif "lean" in name:
         cands.extend(["buckets_200.bkt", "buckets_200_deep.bkt"])
     cands.extend([
+        "buckets_1600_v2.bkt",
         "buckets_1200_v2.bkt",
         "buckets_1000_v2.bkt",
         "buckets_800_v2.bkt",
@@ -240,6 +241,7 @@ def find_best_blueprint(
         return bp_override, bkt_override or _infer_buckets_for_bp(bp_override)
 
     preferred = (
+        ("bp_n6_s100_cash_5w_server_1600bkt.bp", "buckets_1600_v2.bkt"),
         ("bp_n6_s100_cash_5w_server_1200bkt.bp", "buckets_1200_v2.bkt"),
         ("bp_n6_s100_cash_5w_server_800bkt.bp", "buckets_800_v2.bkt"),
         ("bp_n6_s100_cash_server_max_800bkt.bp", "buckets_800_v2.bkt"),

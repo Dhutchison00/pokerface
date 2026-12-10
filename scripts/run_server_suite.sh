@@ -6,7 +6,7 @@
 #   2. Cash Exploit (--opp-profile soft_pool --opp-mix 0.50, --limp all, raked + r0 OpenPoker.ai)
 #   3. MTT GTO      (0% rake, 0.125bb ante, 8m 10-300bb + native 4m, 3m & 2m Final Table)
 #   4. MTT Exploit  (--opp-profile soft_pool --opp-mix 0.50, --limp all, 8m + native 4m/3m/2m FT)
-#   5. Bonus (all_ultra): Cash Station (--opp-profile limp_station --opp-mix 0.70 for ultra-soft tables)
+#   5. Bonus (opt-in via INCLUDE_STATION=1): Cash Station (--opp-profile limp_station --opp-mix 0.70)
 #
 # Modes:
 #   Standard (64-128 vCPU, 128 GB RAM, sequential, ~160 GB total .bp):
@@ -19,7 +19,7 @@
 #
 #   Ultra (128 physical OCPUs / 256 threads, 2 TB RAM, NUMA-pinned parallel pool + /dev/shm snaps):
 #     ./scripts/run_server_suite.sh all_ultra     [THREADS]  # Runs EVERYTHING end-to-end!
-#     ./scripts/run_server_suite.sh ultra_tvn     [THREADS]  # Only 2-round 640k-PBS TurnValueNet Ultra
+#     ./scripts/run_server_suite.sh ultra_tvn     [THREADS]  # Only 3-round 1.1M-PBS TurnValueNet Ultra
 #     ./scripts/run_server_suite.sh ultra_bps     [THREADS]  # Only NUMA-parallel Ultra blueprints
 #
 # Crash / spot-instance safe:
@@ -42,9 +42,9 @@ LOG_DIR="${LOG_DIR:-$DATA_DIR/logs_suite}"
 FORCE="${FORCE:-0}"
 OPP_MIX="${OPP_MIX:-0.50}"
 STATION_MIX="${STATION_MIX:-0.70}"
-INCLUDE_STATION="${INCLUDE_STATION:-1}"
+INCLUDE_STATION="${INCLUDE_STATION:-0}"
 ULTRA_WORKERS="${ULTRA_WORKERS:-}"
-ULTRA_SNAPS="${ULTRA_SNAPS:-12}"
+ULTRA_SNAPS="${ULTRA_SNAPS:-16}"
 MAX_LIVE_GB="${MAX_LIVE_GB:-18.0}"
 mkdir -p "$DATA_DIR" "$SNAP_ROOT" "$LOG_DIR"
 
@@ -98,12 +98,20 @@ check_ram_headroom() {
 pick_snap_root() {
     local snaps_count="$1"
     local est_live_gb="$2"
-    local need_shm_gb
-    need_shm_gb="$(awk -v s="$snaps_count" -v g="$est_live_gb" 'BEGIN { printf "%d", (s * g) + 64 }')"
+    local workers="${JOB_WORKERS:-1}"
+    if [[ "$workers" -lt 1 ]]; then
+        workers=1
+    fi
+    local need_gb
+    need_gb="$(awk -v s="$snaps_count" -v g="$est_live_gb" 'BEGIN { printf "%d", (s * g) + 1 }')"
     if [[ -d /dev/shm ]] && command -v df >/dev/null 2>&1; then
-        local shm_free_gb
-        shm_free_gb="$(df -BG --output=avail /dev/shm 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
-        if [[ -n "$shm_free_gb" && "$shm_free_gb" -ge "$need_shm_gb" ]]; then
+        local shm_total_gb shm_free_gb per_worker_cap
+        shm_total_gb="$(df -BG --output=size /dev/shm 2>/dev/null | tail -n 1 | tr -dc '0-9' || true)"
+        shm_free_gb="$(df -BG --output=avail /dev/shm 2>/dev/null | tail -n 1 | tr -dc '0-9' || true)"
+        shm_total_gb="${shm_total_gb:-0}"
+        shm_free_gb="${shm_free_gb:-0}"
+        per_worker_cap=$(( (shm_total_gb - 64) / workers ))
+        if [[ "$per_worker_cap" -gt 0 && "$need_gb" -le "$per_worker_cap" && "$shm_free_gb" -ge $((need_gb + 64)) ]]; then
             echo "/dev/shm/solver_v2_snaps"
             return 0
         fi
@@ -343,7 +351,7 @@ run_mtt_exploit() {
 run_ultra_tvn() {
     echo ""
     echo "========================================================================"
-    echo ">>> ULTRA STAGE 0: 2-Round ReBeL TurnValueNet ULTRA (640k PBSs, B=256, H=1024 L=4)"
+    echo ">>> ULTRA STAGE 0: 3-Round ReBeL TurnValueNet ULTRA (1.1M PBSs, 0.10%, B=256, H=1024 L=6)"
     echo "========================================================================"
     if [[ ! -f "$DATA_DIR/turn_valuenet_server_ultra.tvn" || "$FORCE" == "1" ]]; then
         "$ROOT_DIR/scripts/train_turn_valuenet_server.sh" ultra "$THREADS"
@@ -414,104 +422,105 @@ run_ultra_blueprints() {
     echo ">>> ULTRA BLUEPRINTS: ${workers} parallel workers x ${job_threads} threads | NUMA nodes=${numa_nodes} | snaps=${ULTRA_SNAPS}"
     echo ">>> Pre-building high-precision SV2BKT02 bucket abstractions (500k samples, 50 iters) using all ${THREADS} threads..."
     echo "========================================================================"
-    for bkt in 200 300 400 600 800 1000 1200; do
+    for bkt in 200 300 400 600 800 1000 1600; do
         ensure_buckets_v2 "$bkt" 500000 50 "$THREADS"
     done
 
     # Ordered largest/highest-priority first so heavy jobs overlap cleanly with zero tail stragglers!
+    # Every target is strictly <= 17.24 GB live .bp (enforced by MAX_LIVE_GB=18.0 for 32 GB desktop!).
     # Format per entry: "PRESET|STACK|BUCKETS|ITERS|OUT_NAME|OPP_PROFILE|EXTRA_ARGS"
     local JOBS=(
-        # --- Flagship Heavy 8-Max & 6-Max (start first to maximize parallel overlap!) ---
-        "8max_cash_5w_server|100|400|6000000000|bp_n8_s100_cash_5w_server_400bkt|gto|"
-        "8max_mtt_5w_server|100|300|6000000000|bp_n8_s100_mtt_5w_server_300bkt|gto|"
-        "6max_cash_5w_server|100|1200|6000000000|bp_n6_s100_cash_5w_server_1200bkt|gto|"
-        "6max_cash_5w_server|100|1200|5000000000|bp_n6_s100_cash_5w_server_r0_1200bkt|gto|--rake-pct 0 --rake-cap 0"
+        # --- Flagship Heavy 8-Max & 1,600-Bucket 6-Max (12B-15B deals, 16 snaps!) ---
+        "8max_cash_5w_server|100|400|15000000000|bp_n8_s100_cash_5w_server_400bkt|gto|"
+        "6max_cash_5w_server|100|1600|15000000000|bp_n6_s100_cash_5w_server_1600bkt|gto|"
+        "8max_mtt_5w_server|100|300|12000000000|bp_n8_s100_mtt_5w_server_300bkt|gto|"
+        "6max_cash_5w_server|100|1600|12000000000|bp_n6_s100_cash_5w_server_r0_1600bkt|gto|--rake-pct 0 --rake-cap 0"
 
-        # --- 8-Max Deep GTO (200-300bb @ 800 bkt) & 8-Max Limp-All Exploit (100-300bb) ---
-        "8max_cash_deep_5w|300|800|5000000000|bp_n8_s300_cash_deep_5w_800bkt|gto|"
-        "8max_cash_deep_5w|200|800|5000000000|bp_n8_s200_cash_deep_5w_800bkt|gto|"
-        "8max_cash_limp_5w|300|200|4000000000|bp_n8_s300_cash_limp_5w_exploit_200bkt|soft_pool|"
-        "8max_cash_limp_5w|200|200|4000000000|bp_n8_s200_cash_limp_5w_exploit_200bkt|soft_pool|"
-        "8max_cash_limp_5w|100|300|4000000000|bp_n8_s100_cash_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_mtt_limp_5w|200|200|4000000000|bp_n8_s200_mtt_limp_5w_exploit_200bkt|soft_pool|"
-        "8max_mtt_limp_5w|100|300|4000000000|bp_n8_s100_mtt_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_cash_limp_5w|200|200|4000000000|bp_n8_s200_cash_limp_5w_200bkt|gto|"
-        "8max_cash_limp_5w|100|300|4000000000|bp_n8_s100_cash_limp_5w_300bkt|gto|"
+        # --- 8-Max Deep GTO (200-300bb @ 800 bkt) & 8-Max Limp-All (100-300bb, 8B-10B deals) ---
+        "8max_cash_deep_5w|300|800|10000000000|bp_n8_s300_cash_deep_5w_800bkt|gto|"
+        "8max_cash_deep_5w|200|800|10000000000|bp_n8_s200_cash_deep_5w_800bkt|gto|"
+        "8max_cash_limp_5w|300|200|8000000000|bp_n8_s300_cash_limp_5w_exploit_200bkt|soft_pool|"
+        "8max_cash_limp_5w|200|200|8000000000|bp_n8_s200_cash_limp_5w_exploit_200bkt|soft_pool|"
+        "8max_cash_limp_5w|100|300|10000000000|bp_n8_s100_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|200|200|8000000000|bp_n8_s200_mtt_limp_5w_exploit_200bkt|soft_pool|"
+        "8max_mtt_limp_5w|100|300|10000000000|bp_n8_s100_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|200|200|8000000000|bp_n8_s200_cash_limp_5w_200bkt|gto|"
+        "8max_cash_limp_5w|100|300|10000000000|bp_n8_s100_cash_limp_5w_300bkt|gto|"
 
-        # --- 6-Max Cash Limp-All (GTO + Exploit, Raked + OpenPoker r0, 600 bkt @ 50-200bb, 400 bkt @ 300bb) ---
-        "6max_cash_limp_5w|300|400|4000000000|bp_n6_s300_cash_limp_5w_400bkt|gto|"
-        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_600bkt|gto|"
-        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_600bkt|gto|"
-        "6max_cash_limp_5w|50|600|4000000000|bp_n6_s50_cash_limp_5w_600bkt|gto|"
-        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_r0_600bkt|gto|--rake-pct 0 --rake-cap 0"
-        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_r0_600bkt|gto|--rake-pct 0 --rake-cap 0"
-        "6max_cash_limp_5w|300|400|4000000000|bp_n6_s300_cash_limp_5w_exploit_400bkt|soft_pool|"
-        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_exploit_600bkt|soft_pool|"
-        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_exploit_600bkt|soft_pool|"
-        "6max_cash_limp_5w|50|600|4000000000|bp_n6_s50_cash_limp_5w_exploit_600bkt|soft_pool|"
-        "6max_cash_limp_5w|300|400|4000000000|bp_n6_s300_cash_limp_5w_r0_exploit_400bkt|soft_pool|--rake-pct 0 --rake-cap 0"
-        "6max_cash_limp_5w|200|600|4000000000|bp_n6_s200_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
-        "6max_cash_limp_5w|100|600|4000000000|bp_n6_s100_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
-        "6max_cash_limp_5w|50|600|4000000000|bp_n6_s50_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        # --- 6-Max Cash Limp-All (GTO + Exploit, Raked + OpenPoker r0, 8B-10B deals) ---
+        "6max_cash_limp_5w|300|400|8000000000|bp_n6_s300_cash_limp_5w_400bkt|gto|"
+        "6max_cash_limp_5w|200|600|8000000000|bp_n6_s200_cash_limp_5w_600bkt|gto|"
+        "6max_cash_limp_5w|100|600|10000000000|bp_n6_s100_cash_limp_5w_600bkt|gto|"
+        "6max_cash_limp_5w|50|600|8000000000|bp_n6_s50_cash_limp_5w_600bkt|gto|"
+        "6max_cash_limp_5w|200|600|8000000000|bp_n6_s200_cash_limp_5w_r0_600bkt|gto|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|100|600|10000000000|bp_n6_s100_cash_limp_5w_r0_600bkt|gto|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|300|400|8000000000|bp_n6_s300_cash_limp_5w_exploit_400bkt|soft_pool|"
+        "6max_cash_limp_5w|200|600|8000000000|bp_n6_s200_cash_limp_5w_exploit_600bkt|soft_pool|"
+        "6max_cash_limp_5w|100|600|10000000000|bp_n6_s100_cash_limp_5w_exploit_600bkt|soft_pool|"
+        "6max_cash_limp_5w|50|600|8000000000|bp_n6_s50_cash_limp_5w_exploit_600bkt|soft_pool|"
+        "6max_cash_limp_5w|300|400|8000000000|bp_n6_s300_cash_limp_5w_r0_exploit_400bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|200|600|8000000000|bp_n6_s200_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|100|600|10000000000|bp_n6_s100_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
+        "6max_cash_limp_5w|50|600|8000000000|bp_n6_s50_cash_limp_5w_r0_exploit_600bkt|soft_pool|--rake-pct 0 --rake-cap 0"
 
         # --- 8-Max MTT GTO (10-50, 200-300bb @ 800 bkt) & 8-Max Cash GTO (10-50bb @ 600 bkt) ---
-        "8max_mtt_5w_server|300|800|5000000000|bp_n8_s300_mtt_5w_server_800bkt|gto|"
-        "8max_mtt_5w_server|200|800|5000000000|bp_n8_s200_mtt_5w_server_800bkt|gto|"
-        "8max_mtt_5w_server|50|800|5000000000|bp_n8_s50_mtt_5w_server_800bkt|gto|"
-        "8max_mtt_5w_server|35|800|4000000000|bp_n8_s35_mtt_5w_server_800bkt|gto|"
-        "8max_mtt_5w_server|20|800|3000000000|bp_n8_s20_mtt_5w_server_800bkt|gto|"
-        "8max_mtt_5w_server|10|800|3000000000|bp_n8_s10_mtt_5w_server_800bkt|gto|"
-        "8max_cash_5w_server|50|600|5000000000|bp_n8_s50_cash_5w_server_600bkt|gto|"
-        "8max_cash_5w_server|35|600|4000000000|bp_n8_s35_cash_5w_server_600bkt|gto|"
-        "8max_cash_5w_server|20|600|3000000000|bp_n8_s20_cash_5w_server_600bkt|gto|"
-        "8max_cash_5w_server|10|600|3000000000|bp_n8_s10_cash_5w_server_600bkt|gto|"
+        "8max_mtt_5w_server|300|800|10000000000|bp_n8_s300_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|200|800|10000000000|bp_n8_s200_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|50|800|10000000000|bp_n8_s50_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|35|800|8000000000|bp_n8_s35_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|20|800|6000000000|bp_n8_s20_mtt_5w_server_800bkt|gto|"
+        "8max_mtt_5w_server|10|800|5000000000|bp_n8_s10_mtt_5w_server_800bkt|gto|"
+        "8max_cash_5w_server|50|600|10000000000|bp_n8_s50_cash_5w_server_600bkt|gto|"
+        "8max_cash_5w_server|35|600|8000000000|bp_n8_s35_cash_5w_server_600bkt|gto|"
+        "8max_cash_5w_server|20|600|6000000000|bp_n8_s20_cash_5w_server_600bkt|gto|"
+        "8max_cash_5w_server|10|600|5000000000|bp_n8_s10_cash_5w_server_600bkt|gto|"
 
-        # --- 8-Max Cash & MTT Limp Exploit Mid/Short Stacks (10-50bb) ---
-        "8max_cash_limp_5w|50|300|4000000000|bp_n8_s50_cash_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_cash_limp_5w|35|300|3500000000|bp_n8_s35_cash_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_cash_limp_5w|20|300|3000000000|bp_n8_s20_cash_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_cash_limp_5w|50|300|4000000000|bp_n8_s50_cash_limp_5w_300bkt|gto|"
-        "8max_mtt_limp_5w|50|300|4000000000|bp_n8_s50_mtt_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_mtt_limp_5w|35|300|3500000000|bp_n8_s35_mtt_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_mtt_limp_5w|20|300|3000000000|bp_n8_s20_mtt_limp_5w_exploit_300bkt|soft_pool|"
-        "8max_mtt_limp_5w|10|300|2500000000|bp_n8_s10_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        # --- 8-Max Cash & MTT Limp Exploit Mid/Short Stacks (10-50bb, 5B-8B deals) ---
+        "8max_cash_limp_5w|50|300|8000000000|bp_n8_s50_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|35|300|6000000000|bp_n8_s35_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|20|300|5000000000|bp_n8_s20_cash_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_cash_limp_5w|50|300|8000000000|bp_n8_s50_cash_limp_5w_300bkt|gto|"
+        "8max_mtt_limp_5w|50|300|8000000000|bp_n8_s50_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|35|300|6000000000|bp_n8_s35_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|20|300|5000000000|bp_n8_s20_mtt_limp_5w_exploit_300bkt|soft_pool|"
+        "8max_mtt_limp_5w|10|300|5000000000|bp_n8_s10_mtt_limp_5w_exploit_300bkt|soft_pool|"
 
-        # --- 6-Max Clean GTO Stack Ladder (20-300bb @ 1000 bkt) ---
-        "6max_cash_clean_5w|300|1000|4000000000|bp_n6_s300_cash_clean_5w_1000bkt|gto|"
-        "6max_cash_clean_5w|200|1000|4000000000|bp_n6_s200_cash_clean_5w_1000bkt|gto|"
-        "6max_cash_clean_5w|50|1000|4000000000|bp_n6_s50_cash_clean_5w_1000bkt|gto|"
-        "6max_cash_clean_5w|35|1000|3500000000|bp_n6_s35_cash_clean_5w_1000bkt|gto|"
-        "6max_cash_clean_5w|20|1000|3000000000|bp_n6_s20_cash_clean_5w_1000bkt|gto|"
+        # --- 6-Max Clean GTO Stack Ladder (20-300bb @ 1000 bkt, 6B-8B deals) ---
+        "6max_cash_clean_5w|300|1000|8000000000|bp_n6_s300_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|200|1000|8000000000|bp_n6_s200_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|50|1000|8000000000|bp_n6_s50_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|35|1000|6000000000|bp_n6_s35_cash_clean_5w_1000bkt|gto|"
+        "6max_cash_clean_5w|20|1000|6000000000|bp_n6_s20_cash_clean_5w_1000bkt|gto|"
 
-        # --- Native 4-Max & 3-Max Final Table MTT (GTO + Exploit, 1000 bkt, < 0.8 GB each!) ---
-        "4max_mtt_server|50|1000|4000000000|bp_n4_s50_mtt_server_1000bkt|gto|"
-        "4max_mtt_server|35|1000|4000000000|bp_n4_s35_mtt_server_1000bkt|gto|"
-        "4max_mtt_server|20|1000|3500000000|bp_n4_s20_mtt_server_1000bkt|gto|"
-        "4max_mtt_server|10|1000|3000000000|bp_n4_s10_mtt_server_1000bkt|gto|"
-        "4max_mtt_server|50|1000|4000000000|bp_n4_s50_mtt_server_exploit_1000bkt|soft_pool|"
-        "4max_mtt_server|35|1000|4000000000|bp_n4_s35_mtt_server_exploit_1000bkt|soft_pool|"
-        "4max_mtt_server|20|1000|3500000000|bp_n4_s20_mtt_server_exploit_1000bkt|soft_pool|"
-        "4max_mtt_server|10|1000|3000000000|bp_n4_s10_mtt_server_exploit_1000bkt|soft_pool|"
-        "3max_mtt_server|50|1000|4000000000|bp_n3_s50_mtt_server_1000bkt|gto|"
-        "3max_mtt_server|35|1000|4000000000|bp_n3_s35_mtt_server_1000bkt|gto|"
-        "3max_mtt_server|20|1000|3500000000|bp_n3_s20_mtt_server_1000bkt|gto|"
-        "3max_mtt_server|10|1000|3000000000|bp_n3_s10_mtt_server_1000bkt|gto|"
-        "3max_mtt_server|50|1000|4000000000|bp_n3_s50_mtt_server_exploit_1000bkt|soft_pool|"
-        "3max_mtt_server|35|1000|4000000000|bp_n3_s35_mtt_server_exploit_1000bkt|soft_pool|"
-        "3max_mtt_server|20|1000|3500000000|bp_n3_s20_mtt_server_exploit_1000bkt|soft_pool|"
-        "3max_mtt_server|10|1000|3000000000|bp_n3_s10_mtt_server_exploit_1000bkt|soft_pool|"
+        # --- Native 4-Max & 3-Max Final Table MTT (GTO + Exploit, 1000 bkt, 6B-8B deals, < 0.7 GB each!) ---
+        "4max_mtt_server|50|1000|8000000000|bp_n4_s50_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|35|1000|8000000000|bp_n4_s35_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|20|1000|6000000000|bp_n4_s20_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|10|1000|5000000000|bp_n4_s10_mtt_server_1000bkt|gto|"
+        "4max_mtt_server|50|1000|8000000000|bp_n4_s50_mtt_server_exploit_1000bkt|soft_pool|"
+        "4max_mtt_server|35|1000|8000000000|bp_n4_s35_mtt_server_exploit_1000bkt|soft_pool|"
+        "4max_mtt_server|20|1000|6000000000|bp_n4_s20_mtt_server_exploit_1000bkt|soft_pool|"
+        "4max_mtt_server|10|1000|5000000000|bp_n4_s10_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|50|1000|8000000000|bp_n3_s50_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|35|1000|8000000000|bp_n3_s35_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|20|1000|6000000000|bp_n3_s20_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|10|1000|5000000000|bp_n3_s10_mtt_server_1000bkt|gto|"
+        "3max_mtt_server|50|1000|8000000000|bp_n3_s50_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|35|1000|8000000000|bp_n3_s35_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|20|1000|6000000000|bp_n3_s20_mtt_server_exploit_1000bkt|soft_pool|"
+        "3max_mtt_server|10|1000|5000000000|bp_n3_s10_mtt_server_exploit_1000bkt|soft_pool|"
 
-        # --- All 4 HU (2-Max) Profiles (10B/6B/4B deals, < 0.4 GB each!) ---
-        "hu200_server_max|200|1000|10000000000|bp_n2_s200_hu200_server_max_1000bkt|gto|"
-        "hu200_server_max|100|1000|6000000000|bp_n2_s100_hu200_server_max_1000bkt|gto|"
-        "hu200_multi|200|800|5000000000|bp_n2_s200_hu_cash_exploit_800bkt|soft_pool|"
-        "hu200_multi|100|800|4000000000|bp_n2_s100_hu_cash_exploit_800bkt|soft_pool|"
-        "hu_mtt_server|100|800|4000000000|bp_n2_s100_hu_mtt_server_800bkt|gto|"
-        "hu_mtt_server|40|800|4000000000|bp_n2_s40_hu_mtt_server_800bkt|gto|"
-        "hu_mtt_server|20|800|4000000000|bp_n2_s20_hu_mtt_server_800bkt|gto|"
-        "hu_mtt_server|100|800|4000000000|bp_n2_s100_hu_mtt_exploit_800bkt|soft_pool|"
-        "hu_mtt_server|40|800|4000000000|bp_n2_s40_hu_mtt_exploit_800bkt|soft_pool|"
-        "hu_mtt_server|20|800|4000000000|bp_n2_s20_hu_mtt_exploit_800bkt|soft_pool|"
+        # --- All 4 HU (2-Max) Profiles (15B/10B/8B/6B deals, < 0.4 GB each!) ---
+        "hu200_server_max|200|1000|15000000000|bp_n2_s200_hu200_server_max_1000bkt|gto|"
+        "hu200_server_max|100|1000|10000000000|bp_n2_s100_hu200_server_max_1000bkt|gto|"
+        "hu200_multi|200|800|8000000000|bp_n2_s200_hu_cash_exploit_800bkt|soft_pool|"
+        "hu200_multi|100|800|6000000000|bp_n2_s100_hu_cash_exploit_800bkt|soft_pool|"
+        "hu_mtt_server|100|800|8000000000|bp_n2_s100_hu_mtt_server_800bkt|gto|"
+        "hu_mtt_server|40|800|6000000000|bp_n2_s40_hu_mtt_server_800bkt|gto|"
+        "hu_mtt_server|20|800|6000000000|bp_n2_s20_hu_mtt_server_800bkt|gto|"
+        "hu_mtt_server|100|800|8000000000|bp_n2_s100_hu_mtt_exploit_800bkt|soft_pool|"
+        "hu_mtt_server|40|800|6000000000|bp_n2_s40_hu_mtt_exploit_800bkt|soft_pool|"
+        "hu_mtt_server|20|800|6000000000|bp_n2_s20_hu_mtt_exploit_800bkt|soft_pool|"
     )
 
     if [[ "$INCLUDE_STATION" == "1" ]]; then
@@ -596,6 +605,7 @@ run_ultra_blueprints() {
         echo "[ultra][slot ${slot}] START ${out_name} (${preset} ${stack}bb ${bkt}bkt ${iters} iters, ${opp_prof}) | numa='${numa_pfx:-none}' | log=${log_file}"
         (
             export JOB_THREADS="$job_threads"
+            export JOB_WORKERS="$workers"
             export JOB_SNAPS="$ULTRA_SNAPS"
             export NUMA_PREFIX="$numa_pfx"
             local extra_arr=()

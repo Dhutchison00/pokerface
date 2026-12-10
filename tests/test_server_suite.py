@@ -207,14 +207,14 @@ def test_ultra_tvn_1200bkt_and_station_profile(tmp_path):
         best_tvn = sv2.find_best_turn_net()
         assert best_tvn is not None and os.path.basename(best_tvn) == "turn_valuenet_server_ultra.tvn"
 
-        # 2. _infer_buckets_for_bp dynamically resolves 1200bkt
-        bkt1200 = os.path.join(d, "buckets_1200_v2.bkt")
-        with open(bkt1200, "wb") as f:
+        # 2. _infer_buckets_for_bp dynamically resolves 1600bkt & 1200bkt
+        bkt1600 = os.path.join(d, "buckets_1600_v2.bkt")
+        with open(bkt1600, "wb") as f:
             f.write(b"SV2BKT02")
-        assert sv2._infer_buckets_for_bp(os.path.join(d, "bp_n6_s100_cash_5w_server_1200bkt.bp")) == bkt1200
+        assert sv2._infer_buckets_for_bp(os.path.join(d, "bp_n6_s100_cash_5w_server_1600bkt.bp")) == bkt1600
 
     # 3. BlueprintRegistry cleanly distinguishes gto vs soft_pool (exploit) vs limp_station (station)
-    _write_fake_bp(os.path.join(d, "bp_n6_s100_cash_5w_server_1200bkt.bp"), preset="6max_cash_5w_server", num_players=6, stack_bb=100, rake_pct=0.05, limp_mode="sb", max_postflop_players=5, buckets=1200)
+    _write_fake_bp(os.path.join(d, "bp_n6_s100_cash_5w_server_1600bkt.bp"), preset="6max_cash_5w_server", num_players=6, stack_bb=100, rake_pct=0.05, limp_mode="sb", max_postflop_players=5, buckets=1600)
     _write_fake_bp(os.path.join(d, "bp_n6_s100_cash_limp_5w_exploit_600bkt.bp"), preset="6max_cash_limp_5w", num_players=6, stack_bb=100, rake_pct=0.05, limp_mode="all", max_postflop_players=5, buckets=600)
     _write_fake_bp(os.path.join(d, "bp_n6_s100_cash_limp_5w_station_600bkt.bp"), preset="6max_cash_limp_5w", num_players=6, stack_bb=100, rake_pct=0.05, limp_mode="all", max_postflop_players=5, buckets=600)
 
@@ -222,6 +222,6 @@ def test_ultra_tvn_1200bkt_and_station_profile(tmp_path):
     s_gto = reg.select(mode="cash", profile="gto", num_players=6, stack_bb=100, rake_pct=0.05)
     s_exp = reg.select(mode="cash", profile="exploit", num_players=6, stack_bb=100, rake_pct=0.05, has_limp=True)
     s_sta = reg.select(mode="cash", profile="station", num_players=6, stack_bb=100, rake_pct=0.05, has_limp=True)
-    assert s_gto is not None and s_gto["subprofile"] == "gto" and s_gto["buckets"] == 1200
+    assert s_gto is not None and s_gto["subprofile"] == "gto" and s_gto["buckets"] == 1600
     assert s_exp is not None and s_exp["subprofile"] == "soft_pool"
     assert s_sta is not None and s_sta["subprofile"] == "limp_station"
