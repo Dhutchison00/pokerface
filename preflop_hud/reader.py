@@ -243,6 +243,20 @@ def card_back_fraction(img, box):
     return float(m.mean())
 
 
+def _hero_cards_bright(img, felt, lay) -> bool:
+    """True when bright white hero hole card faces are visibly present in hero_cards."""
+    fx, fy, fw, fh = felt
+    u0, v0, u1, v1 = lay["hero_cards"]
+    H, W = img.shape[:2]
+    x0, y0 = max(0, int(fx + u0 * fw)), max(0, int(fy + v0 * fh))
+    x1, y1 = min(W, int(fx + u1 * fw)), min(H, int(fy + v1 * fh))
+    crop = img[y0:y1, x0:x1]
+    if crop.size == 0:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    return float(((hsv[..., 1] < 40) & (hsv[..., 2] > 200)).mean()) >= 0.08
+
+
 def _hero_cards_dimmed(img, felt, lay) -> bool:
     """True when hero's hole cards are visibly dimmed/folded on the felt (no bright white faces,
     but greyed-out card faces sitting in hero_cards). Cash games dim hero's cards without a FOLD badge."""
@@ -1159,6 +1173,15 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     bb_texts = sum(1 for t in texts if (a := parse_amount(t["t"])) and a[1])
     st.unit = "BB" if bb_texts >= 2 else "chips"
 
+    # ---- live blue hero action buttons + slider controls (None when pre-action / not hero's turn)
+    # Run BEFORE stack/label matching so texts inside live blue action buttons ("Fold", "Raise 2 BB", etc.)
+    # are marked used="button" and can never be misassigned as seat 0's FOLD badge or bet/stack.
+    st.action_controls = find_action_controls(img, felt, texts, st.bb, st.unit)
+    if st.action_controls and st.to_call_hint is None:
+        call_btn = st.action_controls["buttons"].get("call")
+        if call_btn and call_btn.get("amount") is not None:
+            st.to_call_hint = call_btn["amount"]
+
     def to_bb(a):
         v, is_bb = a
         return v if is_bb or st.unit == "BB" else v / st.bb
@@ -1301,6 +1324,8 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     # ---- hero cards
     st.hero_cards = read_hero_cards(img, felt, lay)
     st.seats[0].has_cards = bool(st.hero_cards and st.hero_cards.get("ranks"))
+    if st.seats[0].has_cards or st.action_controls:
+        st.seats[0].present = True
 
     # ---- community cards
     try:
@@ -1314,9 +1339,16 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     # without keeping a "FOLD" text badge underneath their name. Requiring BOTH missing cards AND
     # visual dimming (dimmed hero cards or dimmed avatar relative to active seats on the table)
     # avoids false folds on 1-frame card-back flickers, between-hands frames, or un-dealt seats.
-    hand_active = bool(st.board) or any(s.has_cards for s in st.seats)
-    hero_dimmed = (st.seats[0].present and not st.seats[0].has_cards and not st.seats[0].folded
-                   and not st.seats[0].sitting_out and not st.seats[0].all_in
+    for s in st.seats:
+        if s.acting and "fold" in s.labels:
+            s.labels = [l for l in s.labels if l != "fold"]
+    hero_acting = bool(st.action_controls) or st.seats[0].acting
+    if hero_acting and "fold" in st.seats[0].labels:
+        st.seats[0].labels = [l for l in st.seats[0].labels if l != "fold"]
+    hero_cards_bright = st.seats[0].has_cards or _hero_cards_bright(img, felt, lay)
+    hand_active = bool(st.board) or any(s.has_cards or s.acting for s in st.seats) or hero_acting
+    hero_dimmed = (st.seats[0].present and not hero_cards_bright and not st.seats[0].folded
+                   and not st.seats[0].sitting_out and not st.seats[0].all_in and not hero_acting
                    and _hero_cards_dimmed(img, felt, lay))
     if hero_dimmed:
         st.seats[0].labels.append("fold")
@@ -1329,9 +1361,13 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
         }
         table_bright = max((v for v in av_p90.values() if v is not None), default=0.0)
         if table_bright >= 160.0:
+            active_lbls = {"check", "call", "bet", "raise"}
             for s in st.seats:
                 if (not s.present or (s.stack is None and len(s.name.strip()) < 5)
-                        or s.has_cards or s.folded or s.sitting_out or s.all_in or s.acting):
+                        or s.has_cards or s.folded or s.sitting_out or s.all_in or s.acting
+                        or any(l in active_lbls for l in s.labels)):
+                    continue
+                if s.idx == 0 and (hero_acting or hero_cards_bright):
                     continue
                 v90 = av_p90.get(s.idx)
                 if v90 is not None and 45.0 <= v90 < 150.0:
@@ -1394,12 +1430,6 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
             for dt in d_texts:
                 if dist((bu, bv), (dt["u"], dt["v"])) < 0.05:
                     dt["used"] = f"dealer{st.button_seat}"
-    # ---- live blue hero action buttons + slider controls (None when pre-action / not hero's turn)
-    st.action_controls = find_action_controls(img, felt, texts, st.bb, st.unit)
-    if st.action_controls and st.to_call_hint is None:
-        call_btn = st.action_controls["buttons"].get("call")
-        if call_btn and call_btn.get("amount") is not None:
-            st.to_call_hint = call_btn["amount"]
 
     st.ok = True
     return st

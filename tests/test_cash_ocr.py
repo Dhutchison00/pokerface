@@ -153,6 +153,20 @@ cv2.circle(img_flicker, (int(fx + (u5 - 0.095) * fw), int(fy + (v5 - 0.04) * fh)
 st_fl = read_table(img_flicker, ocr_result=ocr_res)
 assert not st_fl.seats[5].folded and [s.idx for s in st_fl.seats if s.folded] == [0, 1, 4, 6, 7]
 
+# Hero with bright white cards on felt (even if rank OCR missed for 1 frame and avatar is dark/timer-dimmed)
+# MUST NOT be tagged folded!
+img_hero_bright = img_f.copy()
+cv2.rectangle(img_hero_bright, (fx + int(0.47 * fw), fy + int(0.80 * fh)),
+              (fx + int(0.56 * fw), fy + int(1.03 * fh)), (245, 245, 245), -1)
+st_hb = read_table(img_hero_bright, ocr_result=ocr_res)
+assert not st_hb.seats[0].folded, f"hero with bright cards misread as folded: {st_hb.seats[0].labels}"
+
+# Villain with dark avatar & missing card backs while showing CHECK label MUST NOT be tagged folded!
+u5, v5 = cash_seats[5][0], cash_seats[5][1]
+ocr_check = list(ocr_res) + [(_box(fx + u5 * fw, fy + (v5 + 0.08) * fh), "CHECK", 0.99)]
+st_chk = read_table(img_f, ocr_result=ocr_check)
+assert "check" in st_chk.seats[5].labels and not st_chk.seats[5].folded, st_chk.seats[5].labels
+
 # Tracker marks hero folded (and in_hand=False) when hero's cards dim without a FOLD text badge
 from preflop_hud.tracker import Tracker, observe  # noqa: E402
 tr = Tracker()
@@ -163,5 +177,5 @@ tr.update(observe(st_start, derive_spot(st_start), t=1.0))
 assert tr.in_hand
 tr.update(observe(st_f, derive_spot(st_f), t=2.0))
 assert 0 in tr.hand.folded and not tr.in_hand, (tr.hand.folded, tr.in_hand)
-print("visual fold detection (hero dimmed cards + dimmed avatars + felt trim + tracker) OK")
+print("visual fold detection (hero dimmed cards + dimmed avatars + bright-card guard + felt trim + tracker) OK")
 print("all tests passed")

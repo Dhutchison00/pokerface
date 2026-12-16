@@ -68,7 +68,8 @@ def observe(st, spot=None, t=None) -> dict:
         "board": [f"{c.get('rank') or '?'}{c.get('suit') or '?'}" for c in (st.board or [])],
         "positions": (spot or {}).get("positions") or {},
         "seats": [{"idx": s.idx, "present": s.present, "stack": s.stack, "bet": round(s.bet or 0.0, 3),
-                   "labels": list(s.labels), "has_cards": bool(s.has_cards), "all_in": bool(s.all_in)}
+                   "labels": list(s.labels), "has_cards": bool(s.has_cards), "all_in": bool(s.all_in),
+                   "acting": bool(s.acting)}
                   for s in st.seats],
     }
 
@@ -85,17 +86,18 @@ class Hand:
         self.actions = []            # {street, seat, pos, action, to, inferred}
         self.notes = []
         self.folded, self.allin = set(), set()
-        # who was dealt in: the hero plus seats showing cards (or with chips in) at the start
+        # who was dealt in: the hero plus seats showing cards (or with chips / acting / check) at the start
         self.players = {s["idx"] for s in obs["seats"]
                         if (s["idx"] == 0 and (s["present"] or s["has_cards"] or obs.get("hero") or obs.get("hero_turn")))
-                        or (s["present"] and (s["has_cards"] or s["bet"] > 0))}
+                        or (s["present"] and (s["has_cards"] or s["bet"] > 0 or s.get("acting")
+                                              or ("check" in s["labels"] and "fold" not in s["labels"])))}
         self.contrib = {s["idx"]: s["bet"] for s in obs["seats"] if s["idx"] in self.players}  # blinds
         self.max_bet = max(self.contrib.values(), default=0.0)
         self.acted = set()           # acted voluntarily on this street
         self.last_actor = None
         self.no_cards_frames = {}    # seat -> consecutive frames without cards (fold debounce)
         self._hero_fold_frames = 0   # consecutive frames with "fold" on seat 0 while bright cards still show
-        self._hero_alive_frames = 0  # consecutive frames proving seat 0 is still active after a false fold
+        self._seat_alive_frames = {} # seat -> consecutive frames proving a folded/missing seat is still active
         self._hero_turn_unbet_frames = 0  # consecutive frames with hero_turn=True on an unbet postflop street
         self.players_folded_before = False   # seats already folded when we joined: logged once
         self._last_board_read = None
@@ -311,13 +313,16 @@ class Hand:
         return {"pot": med(r.get("pot")), "dead": med(r.get("dead")),
                 "stacks": {i: med(v) for i, v in (r.get("stacks") or {}).items() if v}}
 
-    def _unfold_hero(self):
-        """Undo a false-positive fold on seat 0 once live frames prove hero is still in the hand."""
-        self.folded.discard(0)
-        self._hero_fold_frames = 0
+    def _unfold_seat(self, seat):
+        """Undo a false-positive fold on `seat` (hero or villain) once live frames prove it is still in."""
+        self.folded.discard(seat)
+        self.no_cards_frames[seat] = 0
+        self._seat_alive_frames[seat] = 0
+        if seat == 0:
+            self._hero_fold_frames = 0
         fold_idx = None
         for idx in range(len(self.actions) - 1, -1, -1):
-            if self.actions[idx]["seat"] == 0 and self.actions[idx]["action"] == "fold":
+            if self.actions[idx]["seat"] == seat and self.actions[idx]["action"] == "fold":
                 fold_idx = idx
                 break
         if fold_idx is None:
@@ -328,26 +333,26 @@ class Hand:
         if fold_st == cur_st:
             self.actions.pop(fold_idx)
         else:
-            # Bogus fold happened on an earlier street that already completed: hero stayed in
+            # Bogus fold happened on an earlier street that already completed: seat stayed in
             # that street (called its high bet, or checked if unbet).
             st_acts = [a for a in self.actions if a["street"] == fold_st]
             high = max((a["to"] or 0.0 for a in st_acts
                         if a["action"] in ("bet", "raise", "call", "allin")), default=0.0)
-            hero_put = max((a["to"] or 0.0 for a in st_acts
-                            if a["seat"] == 0 and a["action"] in ("bet", "raise", "call", "allin")), default=0.0)
+            seat_put = max((a["to"] or 0.0 for a in st_acts
+                            if a["seat"] == seat and a["action"] in ("bet", "raise", "call", "allin")), default=0.0)
             if fold_st == "preflop":
-                hp = self.pos(0)
-                if hp == "BB":
-                    hero_put = max(hero_put, 1.0)
-                elif hp == "SB" or (hp == "BTN" and len(self.positions) == 2):
-                    hero_put = max(hero_put, 0.5)
+                sp = self.pos(seat)
+                if sp == "BB":
+                    seat_put = max(seat_put, 1.0)
+                elif sp == "SB" or (sp == "BTN" and len(self.positions) == 2):
+                    seat_put = max(seat_put, 0.5)
                 high = max(high, 1.0)
-            hero_acted = any(a["seat"] == 0 and a["action"] != "fold" for a in st_acts)
-            if high > hero_put + EPS:
+            seat_acted = any(a["seat"] == seat and a["action"] != "fold" for a in st_acts)
+            if high > seat_put + EPS:
                 fold_act["action"] = "call"
                 fold_act["to"] = round(high, 2)
                 fold_act["inferred"] = True
-            elif not hero_acted and (high <= EPS or (fold_st == "preflop" and self.pos(0) == "BB")):
+            elif not seat_acted and (high <= EPS or (fold_st == "preflop" and self.pos(seat) == "BB")):
                 fold_act["action"] = "check"
                 fold_act["to"] = None
                 fold_act["inferred"] = True
@@ -355,29 +360,70 @@ class Hand:
                 self.actions.pop(fold_idx)
         self.last_actor = self.actions[-1]["seat"] if self.actions else None
 
+    def _unfold_hero(self):
+        self._unfold_seat(0)
+
+    def _villain_live_signal(self, idx, s, unbet_now=False) -> bool:
+        """True when a villain seat shows positive live activity (acting timer, check on an unbet
+        street, active bet/chip badge, or all-in) without a FOLD badge."""
+        if "fold" in s["labels"]:
+            return False
+        if s.get("acting") or s["all_in"]:
+            return True
+        if s["bet"] > self.contrib.get(idx, 0.0) + EPS and self._bet_possible(idx, s):
+            return True
+        if "check" in s["labels"] and (unbet_now or self.street > 0 or (self.pos(idx) == "BB" and self.max_bet <= 1.0 + EPS)):
+            return True
+        if any(lbl in self._CHIP_LABELS for lbl in s["labels"]) and s["bet"] > EPS:
+            return True
+        return False
+
     def update(self, obs):
         self.hero_turn = bool(obs.get("hero_turn"))
         if obs.get("hero") and self.hero and "?" in self.hero and obs["hero"].count("?") < self.hero.count("?")                 and obs["hero"][0::2] == self.hero[0::2]:
             self.hero = obs["hero"]          # a suit that was unreadable at first has been read
-        # Guard against missing seat 0 or an earlier 1-frame false fold: live action buttons, new
-        # hero chips, or sustained bright hole cards without a fold label prove hero is still in.
-        s0 = next((s for s in obs["seats"] if s["idx"] == 0), None)
+        board_now = [c for c in obs["board"] if c[0] != "?"]
+        target_now = {0: 0, 3: 1, 4: 2, 5: 3}.get(len(board_now))
+        board_growing = target_now is not None and target_now > self.street
+        unbet_now = self.max_bet <= EPS or board_growing
+
+        # Self-heal ANY seat (hero or villain) that was missed on frame 1 or falsely folded by an
+        # earlier 1-2 frame OCR/card-back glitch: live timers, checks, new chips, or sustained cards
+        # without a FOLD label prove the seat is still in the hand (checked BEFORE `if self.over:`).
         hero_same_ranks = (
             not self.hero or not obs.get("hero")
             or "".join(sorted(obs["hero"][0::2])) == "".join(sorted(self.hero[0::2]))
         )
-        hero_has_live_cards = bool(s0 and s0["has_cards"] and "fold" not in s0["labels"] and hero_same_ranks)
-        hero_betting = bool(s0 and (s0["all_in"] or s0["bet"] > self.contrib.get(0, 0.0) + EPS))
-        if 0 not in self.players and (self.hero_turn or hero_has_live_cards or hero_betting):
-            self.players.add(0)
-            if s0 is not None:
-                self.contrib.setdefault(0, s0["bet"])
-        if 0 in self.folded:
-            self._hero_alive_frames = self._hero_alive_frames + 1 if hero_has_live_cards else 0
-            if self.hero_turn or hero_betting or self._hero_alive_frames >= 2:
-                self._unfold_hero()
-        else:
-            self._hero_alive_frames = 0
+        for s in obs["seats"]:
+            idx = s["idx"]
+            if idx == 0:
+                live_cards = bool(s["has_cards"] and "fold" not in s["labels"] and hero_same_ranks)
+                betting = bool("fold" not in s["labels"] and (s["all_in"] or s["bet"] > self.contrib.get(0, 0.0) + EPS))
+                if 0 not in self.players and (self.hero_turn or live_cards or betting):
+                    self.players.add(0)
+                    self.contrib.setdefault(0, s["bet"])
+                if 0 in self.folded:
+                    self._seat_alive_frames[0] = self._seat_alive_frames.get(0, 0) + 1 if live_cards else 0
+                    if self.hero_turn or betting or self._seat_alive_frames[0] >= 2:
+                        self._unfold_seat(0)
+                else:
+                    self._seat_alive_frames[0] = 0
+                continue
+            live_cards = bool(s["present"] and s["has_cards"] and "fold" not in s["labels"])
+            live_sig = bool(s["present"] and self._villain_live_signal(idx, s, unbet_now=unbet_now))
+            if idx not in self.players:
+                if s["present"]:
+                    self._seat_alive_frames[idx] = self._seat_alive_frames.get(idx, 0) + 1 if live_cards else 0
+                    if live_sig or self._seat_alive_frames[idx] >= 2:
+                        self.players.add(idx)
+                        self.contrib.setdefault(idx, s["bet"])
+                        self._seat_alive_frames[idx] = 0
+            elif idx in self.folded:
+                self._seat_alive_frames[idx] = self._seat_alive_frames.get(idx, 0) + 1 if live_cards else 0
+                if live_sig or self._seat_alive_frames[idx] >= 2:
+                    self._unfold_seat(idx)
+            else:
+                self._seat_alive_frames[idx] = 0
         for s in obs["seats"]:                # all-in is a state, not only an action we saw
             if s["idx"] in self.players and s["all_in"] and s["idx"] not in self.folded:
                 self.allin.add(s["idx"])
@@ -395,6 +441,8 @@ class Hand:
             # earlier in this hand: log them (in seat order, inferred) so the preflop line is complete
             early = [s["idx"] for s in obs["seats"]
                      if s["present"] and s["idx"] not in self.players and s["idx"] != 0
+                     and not s.get("acting")
+                     and not any(lbl in self._CHIP_LABELS or lbl == "check" for lbl in s["labels"])
                      and ("fold" in s["labels"]
                           or (s["idx"] in self.positions and not s["has_cards"]
                               and s["bet"] <= EPS and "sitting_out" not in s["labels"]))]
@@ -476,11 +524,16 @@ class Hand:
             and (not seats[0]["has_cards"] or self._hero_fold_frames >= 2)
         )
         # seats out of the hand in this frame (for closing a street swept in the same frame)
-        gone_now = {i for i, s in seats.items()
-                    if (hero_fold_now if i == 0 else ("fold" in s["labels"] or (not s["has_cards"] and not s["all_in"])))}
+        gone_now = {
+            i for i, s in seats.items()
+            if (hero_fold_now if i == 0 else (
+                not self._villain_live_signal(i, s, unbet_now=unbet_now)
+                and ("fold" in s["labels"] or (not s["has_cards"] and not s["all_in"]))
+            ))
+        }
         # 1. the board grew: close the street(s) before reading this frame's bets (they were swept)
-        board = [c for c in obs["board"] if c[0] != "?"]
-        target = {0: 0, 3: 1, 4: 2, 5: 3}.get(len(board))
+        board = board_now
+        target = target_now
         if target is not None and target > self.street:
             while self.street < target:
                 self.close_street(gone_now)
@@ -494,23 +547,25 @@ class Hand:
         self._last_board_read = board
         self._note_reads(obs)
 
-        # 2. what each seat did since the last frame: chips added, a FOLD label (or its cards gone
-        #    for two frames), a CHECK label. Several can land in one frame when bots act quickly,
-        #    so they are applied together in seat order, starting after the last actor.
+        # 2. what each seat did since the last frame: chips added, a CHECK label, a FOLD label
+        #    (or its cards gone for two frames without live acting/check evidence). Several can
+        #    land in one frame when bots act quickly, so they are applied together in seat order.
         events = {}
+        cur_unbet = self.max_bet <= EPS
         for i, s in seats.items():
             if i in self.folded:
                 continue
-            gone = not s["has_cards"] and not s["all_in"] and i != 0
+            v_live = (i != 0) and self._villain_live_signal(i, s, unbet_now=cur_unbet)
+            gone = not s["has_cards"] and not s["all_in"] and not v_live and i != 0
             self.no_cards_frames[i] = self.no_cards_frames.get(i, 0) + 1 if gone else 0
             if s["bet"] > self.contrib.get(i, 0.0) + EPS:
                 if not self._bet_possible(i, s):
                     continue                    # a misread mid-animation: more than the seat has
                 events[i] = "chips"
-            elif (hero_fold_now if i == 0 else ("fold" in s["labels"] or self.no_cards_frames[i] >= 2)):
-                events[i] = "fold"
-            elif "check" in s["labels"] and i not in self.acted:
+            elif "check" in s["labels"] and "fold" not in s["labels"] and self.contrib.get(i, 0.0) >= self.max_bet - EPS and i not in self.acted:
                 events[i] = "check"
+            elif (hero_fold_now if i == 0 else ((("fold" in s["labels"]) and not s.get("acting")) or self.no_cards_frames[i] >= 2)):
+                events[i] = "fold"
         if len(events) > 1:
             self.flag(f"several actions in one frame on the {STREETS[self.street]}: put in seat order")
         for i in self.after_last(list(events)):

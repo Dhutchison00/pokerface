@@ -614,4 +614,81 @@ o_af["hero_turn"] = True
 tr_af.update(o_af)
 assert line(tr_af, "flop") == [("SB", "bet", 3.0, False), ("HJ", "fold", None, True)], line(tr_af, "flop")
 print("fast auto-check/fold & late preflop recovery OK")
+
+# ---------------------------------------------------------------- false villain fold guards & recovery ("everyone else folded")
+# 1. Villain whose card backs aren't read (has_cards=False) while acting or showing CHECK must NOT fold!
+tb, tr = Table(), Tracker()
+tr.update(tb.obs())
+for i in (3, 4, 5, 6, 7):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(0, 2.5)
+tr.update(tb.obs())
+tb.fold(1)
+tb.bet(2, 2.5)
+tr.update(tb.obs())
+tb.deal("Td", "7c", "2h")
+for _ in range(3):                                 # BB acting for 3 frames with card backs unreadable
+    o = tb.obs()
+    o["seats"][2]["has_cards"] = False
+    o["seats"][2]["acting"] = True
+    tr.update(o)
+assert tr.state()["in_hand"] == [0, 2] and not tr.hand.over, tr.state()
+tb.check(2)
+for _ in range(3):                                 # BB shows CHECK for 3 frames with card backs unreadable
+    o = tb.obs()
+    o["seats"][2]["has_cards"] = False
+    tr.update(o)
+assert tr.state()["in_hand"] == [0, 2] and not tr.hand.over, tr.state()
+assert line(tr, "flop") == [("BB", "check", None, False)], line(tr, "flop")
+
+# 2. Villain falsely folded earlier (setting in_hand=[0] & hand.over=True!) recovers on acting or CHECK
+tb, tr = flop_hand()
+for _ in range(2):                                 # 2-frame card-back outage folds BB -> hand.over=True
+    o = tb.obs()
+    o["seats"][2]["has_cards"] = False
+    o["seats"][2]["labels"] = []
+    tr.update(o)
+assert tr.state()["in_hand"] == [0] and tr.hand.over, (tr.state()["in_hand"], tr.hand.over)
+o_act = tb.obs()
+o_act["seats"][2]["has_cards"] = False
+o_act["seats"][2]["acting"] = True
+tr.update(o_act)
+assert tr.state()["in_hand"] == [0, 2] and not tr.hand.over, tr.state()
+assert not any(a["seat"] == 2 and a["action"] == "fold" for a in tr.state()["actions"]), tr.state()["actions"]
+
+# 3. Villain falsely folded on preflop right before flop deals -> recovers on flop CHECK across street boundary!
+tb, tr = Table(), Tracker()
+tr.update(tb.obs())
+for i in (3, 4, 5, 6, 7):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(0, 2.5)
+tr.update(tb.obs())
+tb.fold(1)
+tb.bet(2, 2.5)
+tr.update(tb.obs())
+for _ in range(2):
+    o = tb.obs()
+    o["seats"][2]["has_cards"] = False
+    tr.update(o)
+assert tr.state()["in_hand"] == [0] and tr.hand.over
+tb.deal("Td", "7c", "2h")
+tb.check(2)
+o_chk = tb.obs()
+o_chk["seats"][2]["has_cards"] = False
+tr.update(o_chk)
+assert tr.state()["in_hand"] == [0, 2] and tr.state()["street"] == "flop" and not tr.hand.over, tr.state()
+assert line(tr, "flop") == [("BB", "check", None, False)], line(tr, "flop")
+
+# 4. Deal-animation frame 1 misses villain cards (early marks villain folded) -> recovers when cards appear
+tb, tr = Table(), Tracker()
+o1 = tb.obs()
+o1["seats"][7]["has_cards"] = False                # CO's cards still dealing on frame 1
+tr.update(o1)
+assert 7 in tr.hand.folded
+tr.update(tb.obs())                                # CO's cards appear on frame 2 & 3 -> auto-recovers
+tr.update(tb.obs())
+assert 7 in tr.state()["in_hand"] and 7 not in tr.hand.folded, tr.state()
+print("false villain fold guards & self-healing recovery OK")
 print("all tests passed")
