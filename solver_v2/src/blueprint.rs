@@ -7,11 +7,13 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::abstraction::CardAbstraction;
 use crate::cards::{preflop_class_combos, NUM_PREFLOP_CLASSES};
 use crate::config::{SolverConfig, CHIPS_PER_BB};
 use crate::json::Json;
+use crate::mmap::{default_use_mmap, MmapFile};
 use crate::tree::{preflop_action_token, ActionKind, GameTree, NodeKind};
 
 const CKPT_MAGIC: &[u8; 8] = b"SV2CKP01";
@@ -592,8 +594,8 @@ impl TrainingBlueprint {
         InferenceBlueprint {
             tree,
             abstraction: abs,
-            policy,
-            preflop_exact,
+            policy: PolicyData::Owned(policy),
+            preflop_exact: PreflopExactData::Owned(preflop_exact),
             iterations: self.iterations.load(Ordering::Relaxed),
         }
     }
@@ -742,18 +744,104 @@ fn clone_abstraction(src: &CardAbstraction) -> CardAbstraction {
     src.clone_fresh_caches()
 }
 
+/// Backing store for quantized (`u8`) blueprint policy entries: either heap-owned or
+/// zero-copy OS memory-mapped (`MmapFile`) directly from the `.bp` file on SSD.
+pub enum PolicyData {
+    Owned(Vec<u8>),
+    Mapped {
+        mmap: Arc<MmapFile>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl PolicyData {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            PolicyData::Owned(v) => v.as_slice(),
+            PolicyData::Mapped { mmap, offset, len } => &mmap.as_slice()[*offset..*offset + *len],
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match self {
+            PolicyData::Owned(v) => v.len(),
+            PolicyData::Mapped { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_mapped(&self) -> bool {
+        matches!(self, PolicyData::Mapped { .. })
+    }
+}
+
+/// Backing store for exact `f32` preflop average strategies: either heap-owned or read
+/// on-demand from the same memory-mapped `.bp` file via unaligned little-endian decode.
+pub enum PreflopExactData {
+    Owned(Vec<f32>),
+    Mapped {
+        mmap: Arc<MmapFile>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl PreflopExactData {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match self {
+            PreflopExactData::Owned(v) => v.len(),
+            PreflopExactData::Mapped { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> f32 {
+        match self {
+            PreflopExactData::Owned(v) => v[idx],
+            PreflopExactData::Mapped { mmap, offset, .. } => {
+                let s = mmap.as_slice();
+                let o = *offset + idx * 4;
+                f32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]])
+            }
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
+        match self {
+            PreflopExactData::Owned(v) => {
+                for &x in v {
+                    w.write_all(&x.to_le_bytes())?;
+                }
+                Ok(())
+            }
+            PreflopExactData::Mapped { mmap, offset, len } => {
+                w.write_all(&mmap.as_slice()[*offset..*offset + *len * 4])
+            }
+        }
+    }
+}
+
 /// Compact read-only blueprint used during live real-time play & depth-limited search.
 pub struct InferenceBlueprint {
     pub tree: GameTree,
     pub abstraction: CardAbstraction,
     /// Quantized strategies (`u8`, 1 byte/entry) across all nodes & buckets.
-    pub policy: Vec<u8>,
+    pub policy: PolicyData,
     /// Exact float32 preflop average strategies.
-    pub preflop_exact: Vec<f32>,
+    pub preflop_exact: PreflopExactData,
     pub iterations: u64,
 }
 
 impl InferenceBlueprint {
+    #[inline(always)]
+    pub fn is_mapped(&self) -> bool {
+        self.policy.is_mapped()
+    }
+
     /// Read normalized probabilities for `(node_id, bucket)` into `out[..num_actions]`.
     #[inline]
     pub fn strategy(&self, node_id: u32, bucket: usize, out: &mut [f32; 16]) -> usize {
@@ -770,7 +858,7 @@ impl InferenceBlueprint {
                 let off = preflop_avg_offset as usize + bucket * na;
                 let mut s = 0.0f32;
                 for a in 0..na {
-                    out[a] = self.preflop_exact[off + a];
+                    out[a] = self.preflop_exact.get(off + a);
                     s += out[a];
                 }
                 if s > 0.0 {
@@ -781,15 +869,16 @@ impl InferenceBlueprint {
                     return na;
                 }
             }
+            let pol = self.policy.as_slice();
             let off = data_offset as usize + bucket * na;
             let mut sum = 0u32;
             for a in 0..na {
-                sum += self.policy[off + a] as u32;
+                sum += pol[off + a] as u32;
             }
             if sum > 0 {
                 let inv = 1.0 / (sum as f32);
                 for a in 0..na {
-                    out[a] = (self.policy[off + a] as f32) * inv;
+                    out[a] = (pol[off + a] as f32) * inv;
                 }
             } else {
                 let u = 1.0 / (na as f32);
@@ -842,16 +931,23 @@ impl InferenceBlueprint {
             w.write_all(&self.iterations.to_le_bytes())?;
             w.write_all(&(self.policy.len() as u64).to_le_bytes())?;
             w.write_all(&(self.preflop_exact.len() as u64).to_le_bytes())?;
-            w.write_all(&self.policy)?;
-            for &v in &self.preflop_exact {
-                w.write_all(&v.to_le_bytes())?;
-            }
+            w.write_all(self.policy.as_slice())?;
+            self.preflop_exact.write_to(w)?;
             Ok(())
         })
     }
 
     pub fn load<P: AsRef<Path>>(path: P, abstraction: CardAbstraction) -> Result<Self, String> {
-        let mut r = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+        Self::load_with_options(path, abstraction, default_use_mmap())
+    }
+
+    pub fn load_with_options<P: AsRef<Path>>(
+        path: P,
+        abstraction: CardAbstraction,
+        use_mmap: bool,
+    ) -> Result<Self, String> {
+        let path_ref = path.as_ref();
+        let mut r = BufReader::new(File::open(path_ref).map_err(|e| e.to_string())?);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
         if &magic != BP_MAGIC {
@@ -894,6 +990,51 @@ impl InferenceBlueprint {
             return Err("blueprint tree shape mismatch".into());
         }
 
+        let policy_offset = 8 + 4 + cfg_len + 24;
+        let pre_bytes = n_pre
+            .checked_mul(4)
+            .ok_or_else(|| "blueprint preflop_exact size overflow".to_string())?;
+        let pre_offset = policy_offset
+            .checked_add(n_pol)
+            .ok_or_else(|| "blueprint policy offset overflow".to_string())?;
+        let min_file_len = pre_offset
+            .checked_add(pre_bytes)
+            .ok_or_else(|| "blueprint file length overflow".to_string())?;
+
+        if use_mmap {
+            // Release buffered reader before opening share-read mmap handle on Windows.
+            drop(r);
+            if let Ok(mm) = MmapFile::open(path_ref) {
+                if mm.len() < min_file_len {
+                    return Err(format!(
+                        "truncated blueprint file: got {} bytes, expected at least {}",
+                        mm.len(),
+                        min_file_len
+                    ));
+                }
+                let arc = Arc::new(mm);
+                return Ok(Self {
+                    tree,
+                    abstraction,
+                    policy: PolicyData::Mapped {
+                        mmap: Arc::clone(&arc),
+                        offset: policy_offset,
+                        len: n_pol,
+                    },
+                    preflop_exact: PreflopExactData::Mapped {
+                        mmap: arc,
+                        offset: pre_offset,
+                        len: n_pre,
+                    },
+                    iterations,
+                });
+            }
+            // Fallback to heap read if mmap isn't supported on this filesystem.
+            r = BufReader::new(File::open(path_ref).map_err(|e| e.to_string())?);
+            let mut skip = vec![0u8; policy_offset];
+            r.read_exact(&mut skip).map_err(|e| e.to_string())?;
+        }
+
         let mut policy = vec![0u8; n_pol];
         r.read_exact(&mut policy).map_err(|e| e.to_string())?;
         let mut preflop_exact = vec![0.0f32; n_pre];
@@ -905,8 +1046,8 @@ impl InferenceBlueprint {
         Ok(Self {
             tree,
             abstraction,
-            policy,
-            preflop_exact,
+            policy: PolicyData::Owned(policy),
+            preflop_exact: PreflopExactData::Owned(preflop_exact),
             iterations,
         })
     }
@@ -1023,11 +1164,11 @@ impl InferenceBlueprint {
         let mut pol_sum = vec![0u32; first.policy.len()];
         let mut pre_sum = vec![0.0f64; first.preflop_exact.len()];
         let mut max_iter = first.iterations;
-        for (i, &v) in first.policy.iter().enumerate() {
+        for (i, &v) in first.policy.as_slice().iter().enumerate() {
             pol_sum[i] += v as u32;
         }
-        for (i, &v) in first.preflop_exact.iter().enumerate() {
-            pre_sum[i] += v as f64;
+        for i in 0..first.preflop_exact.len() {
+            pre_sum[i] += first.preflop_exact.get(i) as f64;
         }
         for p in &paths[1..] {
             let cur = Self::load(p, clone_abstraction(&abstraction))?;
@@ -1035,11 +1176,11 @@ impl InferenceBlueprint {
                 return Err("snapshot size mismatch".into());
             }
             max_iter = max_iter.max(cur.iterations);
-            for (i, &v) in cur.policy.iter().enumerate() {
+            for (i, &v) in cur.policy.as_slice().iter().enumerate() {
                 pol_sum[i] += v as u32;
             }
-            for (i, &v) in cur.preflop_exact.iter().enumerate() {
-                pre_sum[i] += v as f64;
+            for i in 0..cur.preflop_exact.len() {
+                pre_sum[i] += cur.preflop_exact.get(i) as f64;
             }
         }
         let k = paths.len() as f64;
@@ -1048,8 +1189,8 @@ impl InferenceBlueprint {
         let merged = InferenceBlueprint {
             tree: first.tree,
             abstraction,
-            policy,
-            preflop_exact,
+            policy: PolicyData::Owned(policy),
+            preflop_exact: PreflopExactData::Owned(preflop_exact),
             iterations: max_iter,
         };
         merged.save(out_path).map_err(|e| e.to_string())
@@ -1256,5 +1397,65 @@ impl InferenceBlueprint {
         }
         root.insert("lines".into(), Json::Obj(lines_out));
         Json::Obj(root)
+    }
+}
+
+#[cfg(test)]
+mod mmap_tests {
+    use super::*;
+
+    #[test]
+    fn mmap_and_owned_blueprint_strategies_match_exactly() {
+        let mut cfg = SolverConfig::preset("lean", 3, 20.0).unwrap();
+        cfg.flop_buckets = 12;
+        cfg.turn_buckets = 12;
+        cfg.river_buckets = 12;
+        let abs = CardAbstraction::fast_default(12, 12, 12);
+        let tb = TrainingBlueprint::new(cfg, abs);
+        let mut params = crate::mccfr::TrainParams::default();
+        params.iterations = 200;
+        params.batch_size = 50;
+        params.num_threads = 2;
+        crate::mccfr::train(&tb, &params, false);
+
+        let mut path = std::env::temp_dir();
+        path.push(format!("sv2_bp_mmap_test_{}.bp", std::process::id()));
+        tb.save_inference_streaming(&path).unwrap();
+
+        let owned = InferenceBlueprint::load_with_options(
+            &path,
+            CardAbstraction::fast_default(12, 12, 12),
+            false,
+        )
+        .unwrap();
+        let mapped = InferenceBlueprint::load_with_options(
+            &path,
+            CardAbstraction::fast_default(12, 12, 12),
+            true,
+        )
+        .unwrap();
+        assert!(!owned.is_mapped());
+        assert!(mapped.is_mapped());
+        assert_eq!(owned.policy.as_slice(), mapped.policy.as_slice());
+        assert_eq!(owned.preflop_exact.len(), mapped.preflop_exact.len());
+        for i in 0..owned.preflop_exact.len() {
+            assert_eq!(owned.preflop_exact.get(i).to_bits(), mapped.preflop_exact.get(i).to_bits());
+        }
+
+        let mut p1 = [0.0f32; 16];
+        let mut p2 = [0.0f32; 16];
+        for nid in (0..owned.tree.nodes.len()).step_by(17) {
+            if let NodeKind::Decision { street, .. } = owned.tree.nodes[nid] {
+                let nb = owned.abstraction.num_buckets(street as usize);
+                for b in [0, nb / 2, nb - 1] {
+                    let n1 = owned.strategy(nid as u32, b, &mut p1);
+                    let n2 = mapped.strategy(nid as u32, b, &mut p2);
+                    assert_eq!(n1, n2);
+                    assert_eq!(&p1[..n1], &p2[..n2]);
+                }
+            }
+        }
+        drop(mapped);
+        let _ = std::fs::remove_file(&path);
     }
 }

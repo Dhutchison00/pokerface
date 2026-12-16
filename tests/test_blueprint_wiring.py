@@ -731,6 +731,57 @@ def test_late_flop_join_and_aligned_search_actions():
     print("late-flop range estimation & search action alignment OK")
 
 
+def test_auto_ram_budgeting_and_mmap_selection():
+    # 1. Cross-platform RAM detection & default budgets across 8 / 16 / 32 / 64 GB machines
+    ram = sv2.detect_system_ram_gb()
+    assert ram is None or ram >= 2.0, ram
+    assert sv2.default_max_loaded_gb(8.0) == 3.6
+    assert sv2.default_max_loaded_gb(16.0) == 7.2
+    assert sv2.default_max_loaded_gb(32.0) == 14.4
+    assert sv2.default_max_loaded_gb(64.0) == 24.0
+    with mock.patch.object(sv2, "detect_system_ram_gb", return_value=None):
+        assert sv2.default_max_loaded_gb() == 8.0
+
+    # 2. mmap dramatically shrinks estimated daemon RAM vs eager mode
+    meta_6m = {"file_size_gb": 9.48, "policy_entries": 9_444_856_500, "buckets": 1600}
+    meta_8m = {"file_size_gb": 15.21, "policy_entries": 14_203_565_674, "buckets": 400}
+    assert sv2.estimate_daemon_ram_gb(meta_6m, use_mmap=True) < 1.0
+    assert sv2.estimate_daemon_ram_gb(meta_6m, use_mmap=False) > 10.0
+    assert sv2.estimate_daemon_ram_gb(meta_8m, use_mmap=True) < 3.0
+    assert sv2.estimate_daemon_ram_gb(meta_8m, use_mmap=False) > 16.0
+
+    # 3. BlueprintRegistry filters oversized blueprints cleanly when RAM budget is tight
+    with tempfile.TemporaryDirectory() as d:
+        # Big 8-max 400bkt (policy_entries = 14.2B -> ~2.5 GB mmap, ~17 GB eager)
+        big_p = os.path.join(d, "bp_n8_s100_cash_5w_server_400bkt.bp")
+        small_p = os.path.join(d, "bp_n6_s100_cash_300bkt.bp")
+        _write_fake_bp(small_p, preset="6max_cash", num_players=6, stack_bb=100, buckets=300)
+        cfg_big = {
+            "preset": "8max_cash_5w_server", "num_players": 8, "stack_bb": 100.0,
+            "ante_bb": 0.0, "rake_pct": 0.05, "rake_cap_bb": 3.0, "limp_mode": "sb",
+            "max_postflop_players": 5, "flop_buckets": 400, "turn_buckets": 400, "river_buckets": 400,
+        }
+        cb = json.dumps(cfg_big).encode("utf-8")
+        with open(big_p, "wb") as f:
+            f.write(b"SV2BPR01")
+            f.write(struct.pack("<I", len(cb)))
+            f.write(cb)
+            f.write(struct.pack("<QQQ", 10_000_000_000, 14_203_565_674, 0))
+
+        # Tight 1.5 GB budget skips the ~2.5 GB 8-max blueprint and picks the ~0.3 GB 6-max blueprint
+        reg_tight = sv2.BlueprintRegistry(data_dir=d, max_loaded_gb=1.5, use_mmap=True)
+        sel_tight = reg_tight.select(mode="cash", profile="gto", num_players=8, stack_bb=100, rake_pct=0.05)
+        assert sel_tight is not None and os.path.basename(sel_tight["path"]) == "bp_n6_s100_cash_300bkt.bp", sel_tight
+
+        # 4.0 GB budget with mmap comfortably selects the 15 GB 8-max blueprint (~2.5 GB RAM)
+        reg_mid = sv2.BlueprintRegistry(data_dir=d, max_loaded_gb=4.0, use_mmap=True)
+        sel_mid = reg_mid.select(mode="cash", profile="gto", num_players=8, stack_bb=100, rake_pct=0.05)
+        assert sel_mid is not None and os.path.basename(sel_mid["path"]) == "bp_n8_s100_cash_5w_server_400bkt.bp", sel_mid
+        st = reg_mid.status(mode="cash", profile="gto", num_players=8, stack_bb=100, rake_pct=0.05)
+        assert st["mmap"] is True and st["max_loaded_gb"] == 4.0 and st["selected_ram_gb"] < 3.0, st
+    print("auto-RAM budgeting & mmap selection OK")
+
+
 if __name__ == "__main__":
     test_modes_profile_support()
     test_real_workspace_blueprints_wired()
@@ -741,6 +792,7 @@ if __name__ == "__main__":
     test_hud_icm_5way_and_postflop_range_routing()
     test_prebuilt_windows_exe_fallback()
     test_late_flop_join_and_aligned_search_actions()
+    test_auto_ram_budgeting_and_mmap_selection()
     test_postflop_engine_routes_all_four_profiles()
     test_solved_charts_profile_routing()
     test_server_api_and_switches_html()

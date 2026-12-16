@@ -924,7 +924,7 @@ class PostflopEngine:
     def __init__(self, lookup, gtopen_dir=None, port=PORT, api=None,
                  v2_server=None, use_v2=None, v2_blueprint=None, v2_buckets=None,
                  v2_turn_net=None, hu_engine=None, v2_time_ms=5000,
-                 v2_registry=None, v2_data_dir=None, v2_max_loaded_gb=20.0):
+                 v2_registry=None, v2_data_dir=None, v2_max_loaded_gb=None):
         self.lookup = lookup
         self.gtopen_dir, self.port = gtopen_dir, port
         self._api = api                       # api(path, body) -> dict; tests pass a fake
@@ -980,7 +980,7 @@ class PostflopEngine:
                 self._v2_registry = v2.BlueprintRegistry(
                     data_dir=v2_data_dir,
                     turn_net_path=v2_turn_net,
-                    max_loaded_gb=float(v2_max_loaded_gb),
+                    max_loaded_gb=float(v2_max_loaded_gb) if v2_max_loaded_gb is not None else None,
                 )
                 self._v2_owns_registry = True
                 self._register_close()

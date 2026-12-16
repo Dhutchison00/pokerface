@@ -83,6 +83,11 @@ because they are too large for git.
    `solver_v2/bin/win64/solver_v2.exe` (used automatically with no Rust install needed). On macOS or
    Linux — or after editing Rust source — compile once with Rust installed:
    `python -m preflop_hud.solver_v2 build`.
+4. **Low-RAM support (8–16 GB PCs):** `solver_v2` memory-maps `.bp` policy arrays read-only from
+   SSD by default (`~0.65 GB` RAM for 6-max `1600bkt`, `~2.45 GB` RAM for 8-max `400bkt`), and
+   `BlueprintRegistry` automatically sizes its daemon cache to your machine's installed RAM. Set
+   `"solver_v2_max_loaded_gb"` in `config.json` to override the cap, or `SOLVER_V2_NO_MMAP=1` to
+   force eager RAM loading.
 
 ## What it reads
 

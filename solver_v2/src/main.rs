@@ -13,6 +13,7 @@ mod exact_hu;
 mod flop_dl;
 mod json;
 mod mccfr;
+mod mmap;
 mod rng;
 mod search;
 mod tree;
@@ -279,7 +280,8 @@ fn load_inference_bp(args: &[String]) -> Result<InferenceBlueprint, String> {
         let fb: usize = get_arg(args, "--buckets").and_then(|s| s.parse().ok()).unwrap_or(200);
         CardAbstraction::fast_default(fb, fb, fb)
     };
-    InferenceBlueprint::load(&bp_path, abs)
+    let use_mmap = !has_flag(args, "--no-mmap") && mmap::default_use_mmap();
+    InferenceBlueprint::load_with_options(&bp_path, abs, use_mmap)
 }
 
 fn cmd_export_preflop(args: &[String]) -> Result<(), String> {
@@ -351,10 +353,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut cache = SearchCache::new(3);
     // Ready handshake line
     let turn_net_gpu = turn_net.as_ref().map_or(false, |n| n.has_gpu());
+    let blueprint_mmap = bp.as_ref().map_or(false, |b| b.is_mapped());
     writeln!(
         stdout,
-        "{{\"ready\":true,\"has_blueprint\":{},\"has_turn_net\":{},\"turn_net_gpu\":{}}}",
+        "{{\"ready\":true,\"has_blueprint\":{},\"blueprint_mmap\":{},\"has_turn_net\":{},\"turn_net_gpu\":{}}}",
         bp.is_some(),
+        blueprint_mmap,
         turn_net.is_some(),
         turn_net_gpu
     )

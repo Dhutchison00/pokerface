@@ -724,12 +724,96 @@ def read_blueprint_header(
         "buckets": int(cfg.get("flop_buckets") or _bkt_count_from_name(fn_l)),
         "preset": preset,
         "iterations": int(iterations),
+        "policy_entries": int(n_pol),
+        "preflop_entries": int(n_pre),
         "file_size_gb": size_bytes / 1e9,
     }
 
 
+def detect_system_ram_gb() -> float | None:
+    """Return total installed physical RAM in GiB (cross-platform, zero external dependencies)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStatEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatEx()
+            stat.dwLength = ctypes.sizeof(_MemStatEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(float(stat.ullTotalPhys) / (1024.0 ** 3), 2)
+        else:
+            if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
+                total = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+                if total > 0:
+                    return round(float(total) / (1024.0 ** 3), 2)
+            if os.path.isfile("/proc/meminfo"):
+                with open("/proc/meminfo", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("MemTotal:"):
+                            kb = float(line.split()[1])
+                            return round(kb / (1024.0 ** 2), 2)
+    except Exception:
+        pass
+    return None
+
+
+def default_max_loaded_gb(system_ram_gb: float | None = None) -> float:
+    """Choose a safe resident RAM budget for `BlueprintRegistry` from installed physical RAM.
+
+    Reserves ~3.5 GB for the OS, browser, poker client, and OCR (~45% of total RAM, clamped to
+    2.0..24.0 GB): ~3 GB on 8 GB PCs, ~7 GB on 16 GB PCs, ~14 GB on 32 GB PCs, ~24 GB on 64 GB+.
+    """
+    ram = detect_system_ram_gb() if system_ram_gb is None else float(system_ram_gb)
+    if ram is None or ram <= 0.0:
+        return 8.0
+    budget = min(ram * 0.45, max(2.0, ram - 4.0))
+    return round(max(2.0, min(24.0, budget)), 1)
+
+
+def default_use_mmap() -> bool:
+    """Whether `solver_v2` maps `.bp` policy arrays via OS mmap (disabled if `SOLVER_V2_NO_MMAP=1`)."""
+    return os.environ.get("SOLVER_V2_NO_MMAP", "").strip().lower() not in ("1", "true", "yes")
+
+
+def estimate_daemon_ram_gb(meta: dict[str, Any] | None, use_mmap: bool | None = None) -> float:
+    """Estimate a `solver_v2 serve` daemon's physical heap RAM footprint in GB.
+
+    With `mmap` enabled (default), `policy` (9-15 GB) and `preflop_exact` (0.1-0.9 GB) are
+    demand-paged read-only from SSD, so private RAM is only the `GameTree` node array plus
+    bucket centroids, TurnValueNet (~56 MB), and SearchCache (~0.25 GB base).
+    """
+    if meta is None:
+        return 0.25
+    mmap_on = default_use_mmap() if use_mmap is None else bool(use_mmap)
+    fsize = float(meta.get("file_size_gb") or 0.0)
+    if not mmap_on:
+        return round(fsize * 1.15 + 0.25, 3)
+    n_pol = int(meta.get("policy_entries") or 0)
+    bkts = max(int(meta.get("buckets") or 200), 100)
+    if n_pol > 0:
+        # Empirically calibrated against live Windows WorkingSet measurements:
+        #   6m 100bb 1600bkt (9.44B entries, 9.48 GB file) -> ~0.65 GB WorkingSet
+        #   8m 100bb 400bkt  (14.20B entries, 15.21 GB file) -> ~2.45 GB WorkingSet
+        tree_gb = (n_pol / (bkts * 3.2)) * 200.0 / 1e9
+    else:
+        tree_gb = fsize * min(0.18, 60.0 / bkts)
+    return round(max(0.30, tree_gb + 0.30), 3)
+
+
 class BlueprintRegistry:
-    """Multi-format, multi-stack blueprint router with a 32 GB desktop-safe LRU daemon cache.
+    """Multi-format, multi-stack blueprint router with an auto-RAM-budgeted LRU daemon cache.
 
     Supports all 4 versions (`mode='cash'|'mtt'` x `profile='gto'|'exploit'`) across 2..8 players,
     10..300bb stacks, raked/r0 cash, limped/standard pots, and 5-way postflop blueprints.
@@ -739,13 +823,20 @@ class BlueprintRegistry:
         self,
         data_dir: str | list[str] | tuple[str, ...] | None = None,
         turn_net_path: str | None = None,
-        max_loaded_gb: float = 20.0,
+        max_loaded_gb: float | None = None,
+        use_mmap: bool | None = None,
     ):
         self.data_dirs = _normalize_dirs(data_dir) if data_dir is not None else _active_data_dirs()
         self.data_dir = self.data_dirs[0]
         self._turn_net_override = turn_net_path
         self.turn_net_path = find_best_turn_net(turn_net_path, search_dirs=self.data_dirs)
-        self.max_loaded_gb = float(max_loaded_gb)
+        self.system_ram_gb = detect_system_ram_gb()
+        self.use_mmap = default_use_mmap() if use_mmap is None else bool(use_mmap)
+        self.max_loaded_gb = (
+            default_max_loaded_gb(self.system_ram_gb)
+            if max_loaded_gb is None
+            else float(max_loaded_gb)
+        )
         self._entries: list[dict[str, Any]] = []
         self._dir_sig: Any = None
         self._daemons: OrderedDict[str, tuple[SolverV2Server, float]] = OrderedDict()
@@ -854,6 +945,17 @@ class BlueprintRegistry:
         if not cands:
             return None
 
+        # Respect the machine's RAM budget: prefer blueprints whose estimated daemon footprint fits
+        # cleanly inside `max_loaded_gb`, falling back gracefully if all installed files are larger.
+        fitting = [e for e in cands if estimate_daemon_ram_gb(e, use_mmap=self.use_mmap) <= self.max_loaded_gb]
+        if fitting:
+            cands = fitting
+        else:
+            smallest = min(cands, key=lambda e: estimate_daemon_ram_gb(e, use_mmap=self.use_mmap))
+            if estimate_daemon_ram_gb(smallest, use_mmap=self.use_mmap) > self.max_loaded_gb * 1.25:
+                return None
+            cands = [smallest]
+
         def _score(e: dict[str, Any]) -> tuple:
             e_sub = e.get("subprofile") or e["profile"]
             if e_sub == want_sub:
@@ -948,7 +1050,11 @@ class BlueprintRegistry:
             "selected_stack": sel["stack_bb"] if sel else None,
             "selected_buckets": sel["buckets"] if sel else None,
             "selected_iterations": sel["iterations"] if sel else None,
+            "selected_ram_gb": estimate_daemon_ram_gb(sel, use_mmap=self.use_mmap) if sel else None,
             "profile_matched": bool(sel and sel["profile"] == want_prof),
+            "mmap": self.use_mmap,
+            "max_loaded_gb": self.max_loaded_gb,
+            "system_ram_gb": self.system_ram_gb,
         }
 
     def get_server(
@@ -973,7 +1079,7 @@ class BlueprintRegistry:
             multiway_players=multiway_players,
         )
         key = meta["path"] if meta is not None else "__no_bp__"
-        need_gb = float(meta["file_size_gb"]) * 1.15 if meta is not None else 0.1
+        need_gb = estimate_daemon_ram_gb(meta, use_mmap=self.use_mmap) if meta is not None else 0.25
 
         with self._lock:
             if key in self._daemons:
@@ -996,6 +1102,7 @@ class BlueprintRegistry:
                 blueprint_path=meta["path"] if meta is not None else None,
                 buckets_file=meta["buckets_file"] if meta is not None else None,
                 turn_net_path=self.turn_net_path,
+                use_mmap=self.use_mmap,
             )
             srv.start()
             self._daemons[key] = (srv, need_gb)
@@ -1406,11 +1513,13 @@ class SolverV2Server:
         buckets_file: str | None = None,
         buckets: int | None = None,
         turn_net_path: str | None = None,
+        use_mmap: bool | None = None,
     ):
         self.blueprint_path = blueprint_path
         self.buckets_file = buckets_file
         self.buckets = buckets
         self.turn_net_path = turn_net_path
+        self.use_mmap = default_use_mmap() if use_mmap is None else bool(use_mmap)
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._stdin_lock = threading.Lock()
@@ -1434,6 +1543,8 @@ class SolverV2Server:
                 cmd += ["--buckets", str(self.buckets)]
             if self.turn_net_path:
                 cmd += ["--turn-net", self.turn_net_path]
+            if not self.use_mmap:
+                cmd += ["--no-mmap"]
             self._proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,

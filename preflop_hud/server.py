@@ -246,7 +246,11 @@ class App:
             self._bp_registry = v2.BlueprintRegistry(
                 data_dir=self._v2_data_dirs(),
                 turn_net_path=self.cfg.get("solver_v2_turn_net"),
-                max_loaded_gb=float(self.cfg.get("solver_v2_max_loaded_gb", 20.0)),
+                max_loaded_gb=(
+                    float(self.cfg["solver_v2_max_loaded_gb"])
+                    if self.cfg.get("solver_v2_max_loaded_gb") is not None
+                    else None
+                ),
             )
             atexit.register(self._bp_registry.close)
         return self._bp_registry
@@ -307,7 +311,11 @@ class App:
                 v2_time_ms=self.cfg.get("solver_v2_time_ms", 5000),
                 v2_registry=None if pinned_bp else self._get_bp_registry(),
                 v2_data_dir=self._v2_data_dirs(),
-                v2_max_loaded_gb=float(self.cfg.get("solver_v2_max_loaded_gb", 20.0)),
+                v2_max_loaded_gb=(
+                    float(self.cfg["solver_v2_max_loaded_gb"])
+                    if self.cfg.get("solver_v2_max_loaded_gb") is not None
+                    else None
+                ),
             )
         return self.postflop
 
