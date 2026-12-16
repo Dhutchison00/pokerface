@@ -1672,7 +1672,12 @@ def build_search_request(
     st = pinned_start if pinned_start is not None else ((hand.get("start") or {}).get(street) or {})
     pot = st.get("pot")
     stk = st.get("stacks") or {}
-    stacks = [stk.get(s, stk.get(str(s))) for s in seats]
+    shoved_now = {
+        a.get("seat") for a in (hand.get("actions") or [])
+        if a.get("street") == street and a.get("action") == "allin"
+    }
+    prior_allin = set(hand.get("allin") or []) - shoved_now
+    stacks = [0.0 if s in prior_allin else stk.get(s, stk.get(str(s))) for s in seats]
     if not pot or any(x is None for x in stacks):
         return None, f"missing {street} starting pot or stacks"
 
@@ -1756,8 +1761,11 @@ def build_search_request(
                         cur_allin.add(seat)
             cur_last = seat
 
+    from . import icm
+
     g = modes.normalize(game)
     is_cash = g["mode"] == "cash"
+    bfs, _ = icm.hand_bubble_factors(hand, g, seats, street=street)
     req: dict[str, Any] = {
         "board": "".join(board[:3 + si]),
         "starting_pot_bb": float(pot),
@@ -1771,6 +1779,8 @@ def build_search_request(
         "hero_player": seats.index(0),
         "hero_combo": hero if len(hero) == 4 else None,
     }
+    if any(b > 1.001 for b in bfs):
+        req["bubble_factors"] = bfs
     if preflop_key:
         req["preflop_key"] = preflop_key
     if len(seats) == 2 and street == "flop" and pf_steps:

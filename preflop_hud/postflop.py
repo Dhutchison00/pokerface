@@ -399,13 +399,186 @@ def _try_preflop_lib_ranges(hand, lookup, game, allow_exploit=False):
     }
 
 
+def _try_side_pot_ranges(hand, lookup, game):
+    """Build 3-8 way flop starting ranges when 1+ seats went all-in preflop while >=2 live seats
+    continue into a postflop side pot. Seeds each all-in seat from its shove range (`RFI`/`VS_OPEN`
+    allin) and each live seat from its call/iso range vs the jam at the real effective jam depth."""
+    if any(note.startswith("joined") for note in hand.get("notes") or []):
+        return None
+    positions = hand.get("positions") or {}
+    n = len(positions)
+    flop_seats = players_at(hand, "flop")
+    if not n or not (3 <= len(flop_seats) <= 8):
+        return None
+    flop_pos = {s: positions.get(str(s)) for s in flop_seats}
+    if any(not p for p in flop_pos.values()):
+        return None
+
+    pre_acts = [a for a in (hand.get("actions") or []) if a.get("street") == "preflop"]
+    allin_pre = {a["seat"] for a in pre_acts if a.get("action") == "allin" and a.get("seat") in flop_pos}
+    shoved_post = {a["seat"] for a in (hand.get("actions") or []) if a.get("street") != "preflop" and a.get("action") == "allin"}
+    for s in (set(hand.get("allin") or []) - shoved_post) & set(flop_seats):
+        fs = _flop_stack(hand, s)
+        if fs is None or fs <= 0.05:
+            allin_pre.add(s)
+    if not allin_pre:
+        return None
+    live_seats = [s for s in flop_seats if s not in allin_pre]
+    if len(live_seats) < 2:
+        return None
+
+    # Reconstruct preflop starting stacks for each flop seat
+    pre_stacks = {}
+    for s, pos in flop_pos.items():
+        st = _start_stack(hand, s)
+        if st is None:
+            to = max((float(a.get("to") or 0.0) for a in pre_acts if a.get("seat") == s), default=0.0)
+            fs = 0.0 if s in allin_pre else _flop_stack(hand, s)
+            st = None if fs is None else fs + to
+        if st is not None and st > 0.05:
+            pre_stacks[pos] = float(st)
+
+    # Track preflop aggressive sequence
+    seq = [(a.get("seat"), a.get("pos"), a.get("action"), a.get("to")) for a in pre_acts if a.get("action") != "fold"]
+    if not seq:
+        return None
+    txt = ", ".join(f"{p} {act}" + (f" {to:g}" if to else "") for _, p, act, to in seq)
+    dead = ((hand.get("start") or {}).get("preflop") or {}).get("dead") or 0.0
+    sb = _sb_name(n)
+
+    opener = None
+    first_jammer = None
+    last_jammer = None
+    jam_level = 0.0
+    iso_raiser = None
+    limpers = set()
+    for seat, pos, act, to in seq:
+        tov = float(to or 0.0)
+        if act == "raise":
+            if opener is None and first_jammer is None:
+                opener = pos
+            elif first_jammer is not None and tov > jam_level + 0.05:
+                iso_raiser = pos
+        elif act == "allin":
+            if first_jammer is None:
+                first_jammer = pos
+            last_jammer = pos
+            jam_level = max(jam_level, tov, pre_stacks.get(pos, 0.0))
+        elif act == "call" and opener is None and first_jammer is None:
+            limpers.add(pos)
+
+    jammer_ref = last_jammer or first_jammer or flop_pos[next(iter(allin_pre))]
+    jam_depth = max(jam_level, pre_stacks.get(jammer_ref, 0.0), 10.0)
+
+    def fetch_action_weights(eff_q, candidates):
+        """Try ordered `(key, [action_priority...])` lookups; return `(weights, src)` or `(None, None)`."""
+        for key, act_list in candidates:
+            node, src = lookup(n, max(5.0, float(eff_q)), dead, game, key)
+            if node is None:
+                continue
+            reach = np.asarray(node["reach"], float)
+            strat_all = np.asarray(node["strategy"], float)
+            acts = node["actions"]
+            for want in act_list:
+                if want == "allin+raise":
+                    w_comb = np.zeros(169, dtype=float)
+                    for sub_a in ("allin", "raise"):
+                        if sub_a in acts:
+                            w_comb += strat_all[acts.index(sub_a)]
+                    w = np.clip(reach * np.clip(w_comb, 0.0, 1.0), 0.0, 1.0)
+                    if float((w * COMBO_WEIGHTS).sum()) > 1e-3:
+                        return w, src
+                elif want in acts:
+                    w = np.clip(reach * strat_all[acts.index(want)], 0.0, 1.0)
+                    if float((w * COMBO_WEIGHTS).sum()) > 1e-3:
+                        return w, src
+        return None, None
+
+    weights, sources = {}, set()
+    for s, pos in flop_pos.items():
+        p_stk = pre_stacks.get(pos, jam_depth)
+        is_jammer = s in allin_pre
+        if is_jammer:
+            eff_q = min(p_stk, pre_stacks.get(opener, p_stk)) if (opener and opener != pos) else p_stk
+            if opener is None or opener == pos:
+                cands = [(f"RFI:{pos}", ["allin", "allin+raise", "raise"])]
+            else:
+                cands = [
+                    (f"VS_OPEN:{pos}:{opener}", ["allin", "raise", "allin+raise"]),
+                    (f"RFI:{pos}", ["allin", "raise"]),
+                ]
+        elif pos == iso_raiser:
+            ref = opener or jammer_ref
+            eff_q = min(p_stk, jam_depth)
+            cands = [
+                (f"VS_OPEN:{pos}:{ref}", ["raise", "allin"]),
+                (f"RFI:{pos}", ["raise"]),
+            ]
+        elif pos == opener:
+            eff_q = min(p_stk, jam_depth)
+            cands = [
+                (f"VS_3BETJAM:{pos}:{jammer_ref}", ["call"]),
+                (f"VS_3BET:{pos}:{jammer_ref}", ["call", "allin"]),
+                (f"VS_JAM:{pos}:{jammer_ref}", ["call"]),
+                (f"RFI:{pos}", ["raise"]),
+            ]
+        elif iso_raiser is not None and pos != iso_raiser:
+            eff_q = min(p_stk, pre_stacks.get(iso_raiser, p_stk))
+            cands = [
+                (f"VS_OPEN:{pos}:{iso_raiser}", ["call", "raise"]),
+                (f"VS_JAM:{pos}:{jammer_ref}", ["call"]),
+            ]
+        elif opener is None:
+            # Called a first-in jam
+            eff_q = min(p_stk, jam_depth)
+            cands = [
+                (f"VS_JAM:{pos}:{jammer_ref}", ["call"]),
+                (f"VS_OPEN:{pos}:{jammer_ref}", ["call", "raise"]),
+            ]
+        else:
+            # Cold-caller of open + short jam, or limper who called a jam
+            eff_q = min(p_stk, jam_depth)
+            if pos in limpers and pos == sb:
+                cands = [
+                    (f"VS_JAM:{pos}:{jammer_ref}", ["call"]),
+                    (f"RFI:{sb}", ["call", "raise"]),
+                ]
+            else:
+                cands = [
+                    (f"VS_JAM:{pos}:{jammer_ref}", ["call"]),
+                    (f"VS_OPEN:{pos}:{opener}", ["call"]),
+                ]
+        w, src = fetch_action_weights(eff_q, cands)
+        if w is None:
+            w = np.full(169, 0.35, dtype=float)
+            src = "estimated side-pot range"
+        weights[pos] = w
+        sources.add(src)
+
+    allin_names = [flop_pos[s] for s in sorted(allin_pre)]
+    live_stacks = [pre_stacks[flop_pos[s]] for s in live_seats if flop_pos[s] in pre_stacks]
+    eff_live = min(live_stacks) if live_stacks else jam_depth
+    note = (f"Side-pot flop ({', '.join(allin_names)} all-in preflop for {jam_depth:g}bb): "
+            "ranges seeded from preflop jam/call charts")
+    return {
+        "weights": weights,
+        "line": txt,
+        "source": " + ".join(sorted(sources)),
+        "eff_preflop": round(eff_live, 2),
+        "notes": [note],
+    }
+
+
 def build_ranges(hand, lookup, game, multiway=False):
     """lookup(n, eff, dead, game, key) -> (node, source) | (None, reason), e.g. SolvedCharts.node.
-    multiway: the flop had three or more players (tries `solver_v2` line-by-line ranges first
-    for 3-5 way pots, falling back to `mw.multiway_plan`).
+    multiway: the flop had three or more players (tries side-pot all-in ranges when a seat went
+    all-in preflop, then `solver_v2` line-by-line ranges for 3-5 way pots, falling back to `mw.multiway_plan`).
     Returns {"weights": {pos: array(169)}, "line", "source", "notes"} or (None, reason)."""
     g_norm = modes.normalize(game)
     if multiway:
+        side_rng = _try_side_pot_ranges(hand, lookup, game)
+        if side_rng is not None:
+            return side_rng, None
         if 3 <= len(players_at(hand, "flop")) <= 5:
             v2_rng = _try_v2_line_ranges(hand, lookup, game)
             if v2_rng is not None:
@@ -1410,8 +1583,8 @@ class PostflopEngine:
     @staticmethod
     def _v2_key(hand, street, req, bp_id=None):
         payload = {k: req.get(k) for k in ("board", "starting_pot_bb", "stacks_bb", "ranges",
-                                           "actions", "rake_pct", "rake_cap_bb", "menu",
-                                           "allow_oop_donk", "carry_only", "preflop_key",
+                                           "actions", "rake_pct", "rake_cap_bb", "bubble_factors",
+                                           "menu", "allow_oop_donk", "carry_only", "preflop_key",
                                            "hero_player", "hero_combo")}
         if bp_id is not None:
             payload["blueprint"] = bp_id
@@ -1501,10 +1674,19 @@ class PostflopEngine:
                 raw_st = (hand.get("start") or {}).get(s) or {}
                 raw_pot = raw_st.get("pot")
                 raw_stk = raw_st.get("stacks") or {}
-                if raw_pot and all(raw_stk.get(seat, raw_stk.get(str(seat))) is not None for seat in seats):
+                shoved_s = {
+                    a.get("seat") for a in (hand.get("actions") or [])
+                    if a.get("street") == s and a.get("action") == "allin"
+                }
+                prior_allin_s = set(hand.get("allin") or []) - shoved_s
+                resolved_stk = {
+                    seat: (0.0 if seat in prior_allin_s else raw_stk.get(seat, raw_stk.get(str(seat))))
+                    for seat in seats
+                }
+                if raw_pot and all(v is not None for v in resolved_stk.values()):
                     pinned = {
                         "pot": round(float(raw_pot), 2),
-                        "stacks": {seat: round(float(raw_stk.get(seat, raw_stk.get(str(seat)))), 2) for seat in seats},
+                        "stacks": {seat: round(float(v), 2) for seat, v in resolved_stk.items()},
                     }
                     with self._v2_cv:
                         self._v2_street_start = {k: v for k, v in self._v2_street_start.items() if k[0] == hand["id"]}
@@ -1559,7 +1741,9 @@ class PostflopEngine:
             stk = st.get("stacks") or {}
             vals = [stk.get(seat, stk.get(str(seat))) for seat in seats]
             eff = min((x for x in vals if x is not None and x > 0.05), default=None)
-            all_notes = list(base_notes) + list((carry or {}).get("notes") or [])
+            from . import icm
+            _, icm_notes = icm.hand_bubble_factors(hand, game, seats, street=street)
+            all_notes = list(base_notes) + list((carry or {}).get("notes") or []) + list(icm_notes)
             base_meta = {
                 "kind": "v2",
                 "n_players": len(seats),

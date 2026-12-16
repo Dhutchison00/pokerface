@@ -29,7 +29,7 @@ import time
 
 import numpy as np
 
-from . import equity
+from . import equity, icm
 from .cards import COMBO_WEIGHTS as W, TOTAL_COMBOS, RANK_VALUE, HAND_NAMES
 from .spot import POSITION_NAMES
 
@@ -96,7 +96,7 @@ class Tree:
     """Flat preorder list of nodes.  Decision nodes: player, actions, children.
     Terminal nodes: kind 'win' | 'showdown' | 'flop' with investments."""
 
-    def __init__(self, n, stacks, dead, params=None, jamfold_only=False, posted=None):
+    def __init__(self, n, stacks, dead, params=None, jamfold_only=False, posted=None, icm_spec=None):
         self.n = n
         self.p = dict(DEFAULT_PARAMS)
         if params:
@@ -106,6 +106,7 @@ class Tree:
         self.dead = float(dead)                     # antes in the pot
         self.ante = self.dead / n
         self.jamfold_only = jamfold_only
+        self.icm_spec = dict(icm_spec) if icm_spec else None
         self.sb = n - 2 if n >= 3 else 0
         self.bb = n - 1
         self.EQ = equity.load()
@@ -307,6 +308,68 @@ class Tree:
         for i in self.dec:
             for c in self.nodes[i]["children"]:
                 self.parent[c] = i
+        if self.icm_spec is not None:
+            self._attach_icm_utilities()
+
+    def _attach_icm_utilities(self):
+        """Precompute exact Malmuth-Harville `$EV` terminal arrays (in BB-equivalent units)."""
+        spec = self.icm_spec
+        payouts = np.asarray(spec["payouts"], dtype=np.float64)
+        field_count = int(spec.get("field_count") or 0)
+        field_stack = float(spec.get("field_stack") or 0.0)
+        other_stacks = [float(x) for x in (spec.get("other_stacks") or []) if float(x) > 1e-9]
+        n = self.n
+        n_other = len(other_stacks)
+
+        # Baseline stack vector before blinds/antes are awarded (total chips conserved at every terminal)
+        base_all = np.empty(n + n_other, dtype=np.float64)
+        base_all[:n] = self.stacks + self.ante
+        if n_other:
+            base_all[n:] = other_stacks
+
+        total_live = int(np.sum(base_all > 1e-9)) + (field_count if field_stack > 1e-9 else 0)
+        total_chips = float(base_all.sum()) + (field_count * field_stack if field_count > 0 else 0.0)
+        total_prize = float(payouts[:min(len(payouts), total_live)].sum())
+        if total_chips <= 1e-9 or total_prize <= 1e-12:
+            self.icm_spec = None
+            return
+        # Scale so 1.0 unit == average tournament BB ($EV); winner-take-all reproduces Chip EV identically.
+        scale = total_chips / total_prize
+        base_ev = icm.icm_equities(base_all, payouts, field_count=field_count, field_stack=field_stack)[:n]
+
+        def eval_u(end_active: np.ndarray) -> np.ndarray:
+            arr = np.empty(n + n_other, dtype=np.float64)
+            arr[:n] = np.maximum(end_active, 0.0)
+            if n_other:
+                arr[n:] = other_stacks
+            ev = icm.icm_equities(arr, payouts, field_count=field_count, field_stack=field_stack)[:n]
+            return (ev - base_ev) * scale
+
+        for nd in self.nodes:
+            kind = nd["kind"]
+            if kind == "dec":
+                continue
+            inv = nd["inv"]
+            pot = nd["pot"]
+            rem = np.maximum(self.stacks - inv, 0.0)
+            if kind == "win":
+                end = rem.copy()
+                end[nd["winner"]] += pot
+                nd["icm_u"] = eval_u(end)
+            else:
+                a, b = nd["a"], nd["b"]
+                tau = nd.get("tau", 0.0)
+                third = nd.get("third")
+                sp = pot * (1.0 - tau)
+                end_a = rem.copy()
+                end_b = rem.copy()
+                if tau and third is not None:
+                    end_a[third] += tau * pot
+                    end_b[third] += tau * pot
+                end_a[a] += sp
+                end_b[b] += sp
+                nd["icm_u_a"] = eval_u(end_a)
+                nd["icm_u_b"] = eval_u(end_b)
 
 
 def _excl_products(m):
@@ -367,9 +430,14 @@ class CFR:
         n = self.n
         m = reach @ self.wn                     # marginal reach of each player
         excl = _excl_products(m)
-        inv, pot, ante = nd["inv"], nd["pot"], self.t.ante
         vals = np.empty((n, 169))
         if nd["kind"] == "win":
+            icm_u = nd.get("icm_u")
+            if icm_u is not None:
+                for q in range(n):
+                    vals[q] = icm_u[q] * excl[q]
+                return vals
+            inv, pot, ante = nd["inv"], nd["pot"], self.t.ante
             for q in range(n):
                 vals[q] = ((pot if q == nd["winner"] else 0.0) - inv[q] - ante) * excl[q]
             return vals
@@ -380,6 +448,28 @@ class CFR:
                 others *= m[k]
         wa = reach[a] * self.wn
         wb = reach[b] * self.wn
+        icm_ua = nd.get("icm_u_a")
+        if icm_ua is not None:
+            icm_ub = nd["icm_u_b"]
+            sa = S @ wb
+            sb_tot = wb.sum()
+            pa_win_b = S.T @ wa
+            sa_tot = wa.sum()
+            vals[a] = others * (icm_ua[a] * sa + icm_ub[a] * (sb_tot - sa))
+            vals[b] = others * (icm_ua[b] * pa_win_b + icm_ub[b] * (sa_tot - pa_win_b))
+            # Exact spectator ladder equity when two opponents clash (captures free payjumps on folds!)
+            p_a_wins = float(wa @ sa)
+            p_b_wins = float(sa_tot * sb_tot) - p_a_wins
+            for q in range(n):
+                if q == a or q == b:
+                    continue
+                others_q = 1.0
+                for k in range(n):
+                    if k != a and k != b and k != q:
+                        others_q *= m[k]
+                vals[q] = others_q * (icm_ua[q] * p_a_wins + icm_ub[q] * p_b_wins)
+            return vals
+        inv, pot, ante = nd["inv"], nd["pot"], self.t.ante
         for q in range(n):
             if q != a and q != b:
                 vals[q] = (-inv[q] - ante) * excl[q]
@@ -485,13 +575,13 @@ class CFR:
         return out
 
 
-def live_jamfold(stacks, posted, dead, iters=250, params=None):
-    """Jam/fold equilibrium for the players still in, using their real stacks.
+def live_jamfold(stacks, posted, dead, iters=250, params=None, icm_spec=None):
+    """Jam/fold equilibrium for the players still in, using their real stacks (Chip EV or Malmuth-Harville ICM).
 
     stacks/posted are in action order starting with the first player to act
     (everyone earlier has folded).  params: DEFAULT_PARAMS overrides (rake).  Returns (tree, cfr)."""
     n = len(stacks)
-    t = Tree(n, stacks, dead, params, jamfold_only=True, posted=posted)
+    t = Tree(n, stacks, dead, params, jamfold_only=True, posted=posted, icm_spec=icm_spec)
     c = CFR(t)
     c.iterate(iters)
     return t, c

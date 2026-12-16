@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import numpy as np
 
+from . import icm
 from . import lines as L
 from . import modes
 from .cards import COMBO_WEIGHTS as W
@@ -17,8 +18,10 @@ from .solver import SolverStore, live_jamfold, node_export, DEFAULT_PARAMS, _siz
 from .spot import POSITION_NAMES
 
 ACTION_ORDER = ["allin", "raise", "call", "check", "fold"]
-LIVE_RFI_MAX = 9.5      # below this effective stack: pure jam/fold with real stacks
-LIVE_VS_JAM_MAX = 20.0  # first-in jams up to this size: solved live with real stacks
+LIVE_RFI_MAX = 9.5          # below this effective stack: pure jam/fold with real stacks
+LIVE_VS_JAM_MAX = 20.0      # first-in jams up to this size: solved live with real stacks
+LIVE_ICM_RFI_MAX = 15.0     # asymmetric-stack ICM RFI up to this depth: live Malmuth-Harville CFR
+LIVE_ICM_VS_JAM_MAX = 25.0  # asymmetric-stack ICM vs first-in jam up to this depth: live ICM CFR
 REACH_MIN = 0.02        # hands reaching a node less often than this are shown empty
 # A GTOpen line (lines.py) is shown as a chart only when the solver plays it often enough for the
 # node to be converged. Judged here, not at export, so the bar can move without a new solve.
@@ -284,31 +287,136 @@ class SolvedCharts:
         return self.stores[tag]
 
     # ------------------------------------------------------------------ live
+    @staticmethod
+    def _live_icm_spec(spot, game, players):
+        """Build Malmuth-Harville ICM spec for `players` plus any folded players at the table."""
+        stage = game.get("icm_stage")
+        if game.get("mode") != "tournament" or not stage:
+            return None
+        active_pos = {p.get("pos") for p in players if p.get("pos")}
+        tbl = spot.get("table_stacks") or {}
+        other_stacks = [
+            float(v) for pos, v in tbl.items()
+            if pos not in active_pos and v is not None and float(v) > 1e-6
+        ]
+        act_stacks = [float(p.get("total") or 0.0) for p in players]
+        if any(s <= 1e-6 for s in act_stacks):
+            return None
+        all_stacks = act_stacks + other_stacks
+        spec = icm.stage_icm_spec(stage, all_stacks, n_seats=spot.get("n_players"))
+        if spec is None:
+            return None
+        spec["other_stacks"] = other_stacks
+        return spec
+
+    @staticmethod
+    def _spot_is_asymmetric_icm(spot, game, players) -> bool:
+        """True when ICM is active and real table stacks differ enough to beat equal-stack charts."""
+        if game.get("mode") != "tournament" or not game.get("icm_stage"):
+            return False
+        if len(players) < 2 or any((p.get("total") or 0.0) <= 1e-6 for p in players):
+            return False
+        tbl = spot.get("table_stacks") or {}
+        vals = [float(v) for v in tbl.values() if v is not None and float(v) > 1e-6]
+        if len(vals) < 2:
+            vals = [float(p["total"]) for p in players]
+        return icm.stacks_are_asymmetric(vals)
+
+    @staticmethod
+    def _asymmetric_icm_bf_note(spot, game) -> str | None:
+        """Bubble Factor callout when showing an equal-stack ICM chart on an asymmetric table."""
+        stage = game.get("icm_stage")
+        if game.get("mode") != "tournament" or not stage:
+            return None
+        tbl = spot.get("table_stacks") or {}
+        hp = spot.get("hero_pos")
+        if not hp or hp not in tbl or len(tbl) < 2:
+            return None
+        pos_list = [p for p, v in tbl.items() if v is not None and float(v) > 1e-6]
+        stacks = [float(tbl[p]) for p in pos_list]
+        if hp not in pos_list or not icm.stacks_are_asymmetric(stacks):
+            return None
+        spec = icm.stage_icm_spec(stage, stacks, n_seats=spot.get("n_players"))
+        if spec is None:
+            return None
+        h_idx = pos_list.index(hp)
+        v = spot.get("villain") or {}
+        vp = v.get("pos")
+        if vp and vp in pos_list and vp != hp:
+            opps = [vp]
+        else:
+            opps = [p["pos"] for p in (spot.get("behind") or []) if p.get("pos") in pos_list and p["pos"] != hp]
+        if not opps:
+            return None
+        bf_vals = []
+        for op in opps:
+            oi = pos_list.index(op)
+            bf_vals.append((op, icm.pairwise_bubble_factor(
+                stacks, spec["payouts"], h_idx, oi,
+                field_count=spec["field_count"], field_stack=spec["field_stack"],
+            )))
+        # Compare against equal-stack BF at the same stage
+        eq_stacks = [float(np.mean(stacks))] * len(stacks)
+        eq_bf = icm.pairwise_bubble_factor(
+            eq_stacks, spec["payouts"], 0, 1,
+            field_count=spec["field_count"], field_stack=spec["field_stack"],
+        )
+        max_op, max_bf = max(bf_vals, key=lambda x: x[1])
+        min_op, min_bf = min(bf_vals, key=lambda x: x[1])
+        stage_lbl = modes.ICM_STAGES[stage][0]
+        if max_bf >= eq_bf + 0.08:
+            return (f"Asymmetric stacks ({stage_lbl}): Hero BF {max_bf:.2f}x vs {max_op} "
+                    f"(vs {eq_bf:.2f}x equal-stack — play tighter)")
+        if min_bf <= eq_bf - 0.08:
+            return (f"Asymmetric stacks ({stage_lbl}): chip-leader BF {min_bf:.2f}x vs {min_op} "
+                    f"(vs {eq_bf:.2f}x equal-stack — apply more pressure)")
+        return None
+
     def _live_rfi(self, spot, game):
         hero = spot["hero"]
-        players = [hero] + list(spot["behind"])
+        players = [hero] + list(spot.get("behind") or [])
         if len(players) < 2:
             return None
         stacks = [p["total"] for p in players]
         posted = [p["bet"] for p in players]
         dead = max(0.0, spot["pot"] - sum(posted))
-        t, c = live_jamfold(stacks, posted, dead, params=modes.solver_params(game))
+        icm_spec = self._live_icm_spec(spot, game, players)
+        t, c = live_jamfold(stacks, posted, dead, params=modes.solver_params(game), icm_spec=icm_spec)
         d = node_export(c, t.dec[0])
         title = f"{spot['hero_pos']} first in · {spot['eff_bb']:g}bb · push/fold"
-        return _chart_from_node(d, title, "Solver: live jam/fold equilibrium with the real stacks")
+        if icm_spec is not None:
+            stage_lbl = modes.ICM_STAGES[icm_spec["stage"]][0]
+            method = f"Solver: live Malmuth-Harville ICM ({stage_lbl}) equilibrium with real stacks"
+        else:
+            method = "Solver: live jam/fold equilibrium with the real stacks"
+        ch = _chart_from_node(d, title, method)
+        if icm_spec is not None:
+            ch["icm_live"] = True
+        return ch
 
     def _live_vs_jam(self, spot, game):
         v, hero = spot["villain"], spot["hero"]
-        players = [v, hero] + list(spot["behind"])
+        players = [v, hero] + list(spot.get("behind") or [])
+        if len(players) < 2 or any(p.get("total") is None for p in players):
+            return None
         stacks = [p["total"] for p in players]
-        posted = [p["posted"] for p in players]
-        dead = max(0.0, spot["pot"] - sum(p["bet"] for p in players))
-        t, c = live_jamfold(stacks, posted, dead, params=modes.solver_params(game))
+        posted = [p.get("posted", 0.0) for p in players]
+        dead = max(0.0, spot["pot"] - sum(p.get("bet", 0.0) for p in players))
+        icm_spec = self._live_icm_spec(spot, game, players)
+        t, c = live_jamfold(stacks, posted, dead, params=modes.solver_params(game), icm_spec=icm_spec)
         key = f"VS_JAM:{t.names[1]}:{t.names[0]}"
         i = next(j for j in t.dec if t.nodes[j]["key"] == key)
         d = node_export(c, i)
         title = f"{spot['hero_pos']} vs {v['pos']} all-in · {spot['eff_bb']:g}bb"
-        return _chart_from_node(d, title, "Solver: live jam/fold equilibrium with the real stacks")
+        if icm_spec is not None:
+            stage_lbl = modes.ICM_STAGES[icm_spec["stage"]][0]
+            method = f"Solver: live Malmuth-Harville ICM ({stage_lbl}) equilibrium with real stacks"
+        else:
+            method = "Solver: live jam/fold equilibrium with the real stacks"
+        ch = _chart_from_node(d, title, method)
+        if icm_spec is not None:
+            ch["icm_live"] = True
+        return ch
 
     # ------------------------------------------------------------------ grid
     @staticmethod
@@ -375,10 +483,28 @@ class SolvedCharts:
         chip_ev_note = ("ICM: no solve for this spot at this stage, showing chip EV"
                         if game["icm_stage"] else None)
         want_exploit = game.get("profile") == "exploit"
+        rfi_players = [spot["hero"]] + list(spot.get("behind") or []) if spot.get("hero") else []
+        jam_players = ([spot["villain"], spot["hero"]] + list(spot.get("behind") or [])
+                       if (first_in_jam and spot.get("villain") and spot.get("hero")) else [])
+        asym_icm_rfi = (t == "RFI" and eff <= LIVE_ICM_RFI_MAX
+                        and self._spot_is_asymmetric_icm(spot, game, rfi_players))
+        asym_icm_jam = (first_in_jam and eff <= LIVE_ICM_VS_JAM_MAX
+                        and self._spot_is_asymmetric_icm(spot, game, jam_players))
+        if asym_icm_rfi:
+            ch = self._live_rfi(spot, game)
+            if ch is not None:
+                if want_exploit:
+                    ch["note"] = _join_notes(ch.get("note"), ICM_EXPLOIT_PREFLOP_NOTE)
+                return ch, None
+        if asym_icm_jam:
+            ch = self._live_vs_jam(spot, game)
+            if ch is not None:
+                if want_exploit:
+                    ch["note"] = _join_notes(ch.get("note"), ICM_EXPLOIT_PREFLOP_NOTE)
+                return ch, None
         live = (t == "RFI" and eff < LIVE_RFI_MAX) or (first_in_jam and eff <= LIVE_VS_JAM_MAX)
         if live and game["icm_stage"]:
-            # short-stack jam/fold spots are where ICM matters most: an ICM export beats the
-            # chip-EV live solve with the real stacks (and takes priority over Chip-EV exploit)
+            # equal-stack short-stack ICM: precomputed equal-stack ICM export (includes min-raise/limp)
             key = self._key(spot)
             ch = self._grid_chart(spot, game, key, gtopen_only=True)[0] if key else None
             if ch is not None:
@@ -391,20 +517,35 @@ class SolvedCharts:
         if t == "RFI" and eff < LIVE_RFI_MAX:
             ch = self._live_rfi(spot, game)
             if ch:
-                ch["note"] = _join_notes(chip_ev_note, EXPLOIT_PREFLOP_NOTE if want_exploit else None)
+                if not ch.get("icm_live"):
+                    ch["note"] = _join_notes(chip_ev_note, EXPLOIT_PREFLOP_NOTE if want_exploit else None)
+                elif want_exploit:
+                    ch["note"] = _join_notes(ch.get("note"), ICM_EXPLOIT_PREFLOP_NOTE)
             return ch, None
         if first_in_jam and eff <= LIVE_VS_JAM_MAX:
             ch = self._live_vs_jam(spot, game)
-            ch["note"] = _join_notes(chip_ev_note, EXPLOIT_PREFLOP_NOTE if want_exploit else None)
+            if ch:
+                if not ch.get("icm_live"):
+                    ch["note"] = _join_notes(chip_ev_note, EXPLOIT_PREFLOP_NOTE if want_exploit else None)
+                elif want_exploit:
+                    ch["note"] = _join_notes(ch.get("note"), ICM_EXPLOIT_PREFLOP_NOTE)
             return ch, None
         key = self._key(spot)
         if key is None:
             # not one of the HUD's heads-up nodes: the line of play itself, from a GTOpen export
             ch, why = self._line_chart(spot, game)
             if ch is not None:
+                bf_note = self._asymmetric_icm_bf_note(spot, game)
+                if bf_note:
+                    ch["note"] = _join_notes(ch.get("note"), bf_note)
                 return ch, None
             return None, why or "spot isn't in the solver tree (multiway / squeeze / limp-raise)"
-        return self._grid_chart(spot, game, key)
+        ch, msg = self._grid_chart(spot, game, key)
+        if ch is not None:
+            bf_note = self._asymmetric_icm_bf_note(spot, game)
+            if bf_note:
+                ch["note"] = _join_notes(ch.get("note"), bf_note)
+        return ch, msg
 
     def _line_chart(self, spot, game):
         """Chart for the line of play so far (lines.py), from a GTOpen export's lines: multiway

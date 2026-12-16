@@ -32,6 +32,18 @@ const MAX_SUB_REGRET: i64 = 1_500_000_000;
 const EV_FIXED_SCALE: f64 = 10.0; // Fixed-point precision for linear-weighted atomic EV accumulation
 const MAX_SEARCH_PLAYERS: usize = 8;
 
+/// Apply ICM Bubble Factor (`bf >= 1.0`) to a player's postflop net chip payoff (`net`).
+/// Losses (`net < 0.0`) are scaled by `bf` (`d$EV_lose / d$EV_win`), capturing tournament ICM
+/// risk-aversion while remaining an exact identity (`net`) when `bf == 1.0`.
+#[inline(always)]
+pub(crate) fn apply_bubble_factor(net: f64, bf: f64) -> f64 {
+    if net < 0.0 {
+        net * bf
+    } else {
+        net
+    }
+}
+
 /// Continuous Soft Bayesian carry-range update with per-combo trembling-hand prior retention:
 ///   - Every action blends at least `BASE_PRIOR_MIX` (4%) marginal-prior shrinkage:
 ///       `p_eff(a | c) = (1 - prior_mix) * p(a | c) + prior_mix * p_avg(a)`
@@ -129,6 +141,9 @@ pub struct SearchRequest {
     pub actions_so_far: Vec<ObservedAction>,
     pub rake_pct: f64,
     pub rake_cap_chips: i32,
+    /// Per-player ICM Bubble Factors (`>= 1.0`, default `1.0` = Chip EV). Losses are weighted by
+    /// `bubble_factors[p]`, enabling chip-leader pressure and ICM-tight defending postflop.
+    pub bubble_factors: Vec<f64>,
     pub allin_frac: f64,
     pub time_budget_ms: u64,
     pub max_iterations: u64,
@@ -215,6 +230,11 @@ pub fn parse_range_str(text: &str, board: &[u8]) -> Result<Vec<(u16, f32)>, Stri
 }
 
 impl SearchRequest {
+    #[inline]
+    pub fn bubble_factor(&self, p: usize) -> f64 {
+        self.bubble_factors.get(p).copied().unwrap_or(1.0).clamp(1.0, 3.0)
+    }
+
     pub fn from_json(j: &Json) -> Result<Self, String> {
         let board_str = j
             .get("board")
@@ -312,7 +332,7 @@ impl SearchRequest {
                 max_raises: 2,
             }
         } else if board.len() == 5 {
-            let min_stk = stacks_chips.iter().copied().min().unwrap_or(0);
+            let min_stk = stacks_chips.iter().copied().filter(|&s| s > 0).min().unwrap_or(0);
             let spr = min_stk as f64 / (starting_pot_chips.max(1) as f64);
             if n == 2 && spr > 4.0 {
                 // Deep HU River (e.g. 200bb SRP/limp): include realistic polarized overbet (200%),
@@ -341,7 +361,7 @@ impl SearchRequest {
             } else {
                 0
             };
-            let min_stk = stacks_chips.iter().copied().min().unwrap_or(0);
+            let min_stk = stacks_chips.iter().copied().filter(|&s| s > 0).min().unwrap_or(0);
             let spr = min_stk as f64 / (starting_pot_chips.max(1) as f64);
             let turn_agg_seen = actions_so_far
                 .iter()
@@ -414,6 +434,17 @@ impl SearchRequest {
             None => None,
         };
 
+        let mut bubble_factors = vec![1.0f64; n];
+        if let Some(arr) = j.get("bubble_factors").and_then(|v| v.as_arr()) {
+            for (i, v) in arr.iter().take(n).enumerate() {
+                if let Some(bf) = v.as_f64() {
+                    if bf.is_finite() {
+                        bubble_factors[i] = bf.clamp(1.0, 3.0);
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             board,
             starting_pot_chips,
@@ -426,6 +457,7 @@ impl SearchRequest {
             rake_cap_chips: (j.get("rake_cap_bb").and_then(|v| v.as_f64()).unwrap_or(0.0)
                 * CHIPS_PER_BB as f64)
                 .round() as i32,
+            bubble_factors,
             allin_frac: j.get("allin_frac").and_then(|v| v.as_f64()).unwrap_or(0.85),
             time_budget_ms: j.get("time_budget_ms").and_then(|v| v.as_usize()).unwrap_or(5000) as u64,
             max_iterations: j.get("max_iterations").and_then(|v| v.as_usize()).unwrap_or(0) as u64,
@@ -508,6 +540,7 @@ struct Subgame {
     rake_pct: f64,
     rake_cap: i32,
     k_cont: usize,
+    bubble_factors: [f64; MAX_SEARCH_PLAYERS],
     /// Active combos per player: `combos[p][local_idx] = (combo_idx, weight)`
     combos: Vec<Vec<(u16, f32)>>,
     /// Map global combo_idx -> local index (u16::MAX if absent)
@@ -602,7 +635,7 @@ impl Subgame {
             cdfs.push(cdf);
         }
 
-        let min_stack = stacks[..n].iter().copied().min().unwrap_or(0);
+        let min_stack = stacks[..n].iter().copied().filter(|&s| s > 0).min().unwrap_or(0);
         let root_spr = min_stack as f32 / (req.starting_pot_chips.max(1) as f32);
         let flop_entry_idx = bp.and_then(|b| {
             b.tree
@@ -909,7 +942,7 @@ impl Subgame {
                     self.num_leaves += 1;
                     let pot = self.req.starting_pot_chips + st.street_bet[..self.n].iter().sum::<i32>();
                     let min_rem = (0..self.n)
-                        .filter(|&p| (st.active_mask >> p) & 1 != 0)
+                        .filter(|&p| (can_act >> p) & 1 != 0)
                         .map(|p| (self.stacks[p] - st.street_bet[p]).max(0))
                         .min()
                         .unwrap_or(0);
@@ -1026,6 +1059,11 @@ impl Subgame {
         let mut target_ev_cnt = Vec::with_capacity(target_ev_len);
         target_ev_cnt.resize_with(target_ev_len, || AtomicU64::new(0));
 
+        let mut bubble_factors = [1.0f64; MAX_SEARCH_PLAYERS];
+        for p in 0..n {
+            bubble_factors[p] = req.bubble_factor(p);
+        }
+
         Subgame {
             num_players: n,
             street,
@@ -1034,6 +1072,7 @@ impl Subgame {
             rake_pct: req.rake_pct,
             rake_cap: req.rake_cap_chips,
             k_cont: req.k_continuations,
+            bubble_factors,
             combos,
             combo_to_local,
             cdfs,
@@ -1535,11 +1574,12 @@ impl Subgame {
                     0.0
                 };
                 let inv = investments[traverser] as f64;
-                if winner as usize == traverser {
+                let net = if winner as usize == traverser {
                     pot - rake - inv
                 } else {
                     -inv
-                }
+                };
+                apply_bubble_factor(net, self.bubble_factors[traverser])
             }
             SubNode::TerminalShowdown {
                 active_mask,
@@ -1559,7 +1599,7 @@ impl Subgame {
                     self.rake_cap as f64,
                     true,
                 );
-                net[traverser]
+                apply_bubble_factor(net[traverser], self.bubble_factors[traverser])
             }
             SubNode::DepthLeaf {
                 leaf_idx,
@@ -1608,8 +1648,9 @@ impl Subgame {
                     }
                 };
 
+                let bf = self.bubble_factors[traverser];
                 if (active_mask >> traverser) & 1 == 0 || self.k_cont <= 1 {
-                    return do_rollout(&k_vec, rng)[traverser];
+                    return apply_bubble_factor(do_rollout(&k_vec, rng)[traverser], bf);
                 }
 
                 let t_off = self.leaf_regret_offsets[leaf_idx as usize * MAX_SEARCH_PLAYERS + traverser]
@@ -1624,7 +1665,7 @@ impl Subgame {
                     k_vec[traverser] = k;
                     let mut roll_rng = Rng::seed_from_u64(crn_seed);
                     let net = do_rollout(&k_vec, &mut roll_rng);
-                    k_vals[k] = net[traverser];
+                    k_vals[k] = apply_bubble_factor(net[traverser], bf);
                     ev += (t_strat[k] as f64) * k_vals[k];
                 }
                 for k in 0..self.k_cont {
@@ -2326,6 +2367,7 @@ struct SearchRootKey {
     menu: StreetMenu,
     rake_pct_bits: u64,
     rake_cap_chips: i32,
+    bubble_factors_bits: Vec<u64>,
     allin_frac_bits: u64,
     k_continuations: usize,
     allow_oop_donk: bool,
@@ -2344,6 +2386,9 @@ impl SearchRootKey {
             menu: req.menu.clone(),
             rake_pct_bits: req.rake_pct.to_bits(),
             rake_cap_chips: req.rake_cap_chips,
+            bubble_factors_bits: (0..req.stacks_chips.len())
+                .map(|p| req.bubble_factor(p).to_bits())
+                .collect(),
             allin_frac_bits: req.allin_frac.to_bits(),
             k_continuations: req.k_continuations,
             allow_oop_donk: req.allow_oop_donk,
@@ -2363,6 +2408,7 @@ impl SearchRootKey {
             && self.menu.max_raises <= child.menu.max_raises
             && self.rake_pct_bits == child.rake_pct_bits
             && self.rake_cap_chips == child.rake_cap_chips
+            && self.bubble_factors_bits == child.bubble_factors_bits
             && self.allin_frac_bits == child.allin_frac_bits
             && self.k_continuations == child.k_continuations
             && self.allow_oop_donk == child.allow_oop_donk
@@ -3251,6 +3297,9 @@ fn try_exact_hu_folddown(
         }
     }
     let (s0, s1) = (survivors[0], survivors[1]);
+    if req.stacks_chips[s0] <= 0 || req.stacks_chips[s1] <= 0 {
+        return None;
+    }
     let hu_to_act = if target_st.to_act as usize == s0 { 0u8 } else { 1u8 };
     let mut hu_acted = 0u8;
     if (target_st.acted_mask >> s0) & 1 != 0 {
@@ -3270,6 +3319,7 @@ fn try_exact_hu_folddown(
         actions_so_far: req.actions_so_far.clone(),
         rake_pct: req.rake_pct,
         rake_cap_chips: req.rake_cap_chips,
+        bubble_factors: vec![req.bubble_factor(s0), req.bubble_factor(s1)],
         allin_frac: req.allin_frac,
         time_budget_ms: rem_ms,
         max_iterations: if req.max_iterations > 0 {
@@ -3737,5 +3787,104 @@ mod tests {
             "call amount must remain in exact original street coordinates (40bb), got {}",
             call_tn.amount
         );
+    }
+
+    #[test]
+    fn test_preflop_allin_side_pot_3way_search_and_bf_cache() {
+        // 1. 3-way River where Seat 0 went all-in preflop (`stacks_bb[0] == 0.0`, contesting 30bb main pot)
+        //    and Seats 1 & 2 play a 40bb side pot on `AsKd7c4h2s`.
+        //    Seat 0 must be skipped in action order -> target_player == Some(1), and Seat 1 holding `AcAh`
+        //    (top set) must have positive EV and bet for value into the side pot!
+        let j_sp = Json::parse(r#"{
+            "board": "AsKd7c4h2s",
+            "starting_pot_bb": 30.0,
+            "stacks_bb": [0.0, 40.0, 40.0],
+            "ranges": [
+                "AA,KK,QQ,JJ,TT,99,AKs,AQs,AJs,ATs,KQs,AKo",
+                "AA,KK,77,AKs,AQs,KQs,QJs,JTs,T9s,98s,AcAh",
+                "AA,KK,QQ,JJ,77,AKs,AQs,AJs,KQs,KJs,QJs,JTs"
+            ],
+            "actions": [],
+            "hero_player": 1,
+            "hero_combo": "AcAh",
+            "max_iterations": 30000,
+            "num_threads": 4
+        }"#).unwrap();
+        let req_sp = SearchRequest::from_json(&j_sp).unwrap();
+        let res_sp = run_search(&req_sp, None);
+        assert_eq!(res_sp.target_player, Some(1), "all-in seat 0 must be skipped in action order");
+        assert!(res_sp.actions.iter().any(|a| a.kind == ActionKind::Bet), "side-pot bets must be offered");
+        let hf = res_sp.hero_freqs.expect("hero freqs for AcAh");
+        let he = res_sp.hero_evs_bb.expect("hero evs for AcAh");
+        let bet_freq: f64 = res_sp
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| matches!(a.kind, ActionKind::Bet | ActionKind::AllIn))
+            .map(|(i, _)| hf[i])
+            .sum();
+        let max_ev = he.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            bet_freq > 0.20 && max_ev > 31.0,
+            "top set AcAh must extract >30bb main-pot + side-pot value (bet or check-trap); actions={:?} freqs={:?} evs={:?}",
+            res_sp.actions, hf, he
+        );
+
+        // And when OOP (Seat 1) checks, IP (Seat 2) holding top set AcAh MUST value-bet into the side pot (>85%)!
+        let j_sp_ip = Json::parse(r#"{
+            "board": "AsKd7c4h2s",
+            "starting_pot_bb": 30.0,
+            "stacks_bb": [0.0, 40.0, 40.0],
+            "ranges": [
+                "AA,KK,QQ,JJ,TT,99,AKs,AQs,AJs,ATs,KQs,AKo",
+                "AA,KK,77,AKs,AQs,KQs,QJs,JTs,T9s,98s",
+                "AA,KK,QQ,JJ,77,AKs,AQs,AJs,KQs,KJs,QJs,JTs,AcAh"
+            ],
+            "actions": [{"kind": "check"}],
+            "hero_player": 2,
+            "hero_combo": "AcAh",
+            "max_iterations": 30000,
+            "num_threads": 4
+        }"#).unwrap();
+        let res_ip = run_search(&SearchRequest::from_json(&j_sp_ip).unwrap(), None);
+        assert_eq!(res_ip.target_player, Some(2));
+        let hf_ip = res_ip.hero_freqs.expect("hero freqs IP AcAh");
+        let ip_bet_freq: f64 = res_ip
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| matches!(a.kind, ActionKind::Bet | ActionKind::AllIn))
+            .map(|(i, _)| hf_ip[i])
+            .sum();
+        assert!(
+            ip_bet_freq > 0.85,
+            "IP top set AcAh after check must value-bet side pot (>85%); actions={:?} freqs={:?}",
+            res_ip.actions, hf_ip
+        );
+
+        // 2. SearchCache must isolate different `bubble_factors` (never return a Chip-EV cached tree for ICM).
+        let mut cache = SearchCache::new(4);
+        let j1 = Json::parse(r#"{
+            "board": "Ks8d4c2h7s",
+            "starting_pot_bb": 10.0,
+            "stacks_bb": [15.0, 15.0],
+            "ranges": ["AA,KK,65s,53s", "KQo,KJo,QJs"],
+            "bubble_factors": [1.0, 1.0],
+            "max_iterations": 100,
+            "num_threads": 2
+        }"#).unwrap();
+        let j2 = Json::parse(r#"{
+            "board": "Ks8d4c2h7s",
+            "starting_pot_bb": 10.0,
+            "stacks_bb": [15.0, 15.0],
+            "ranges": ["AA,KK,65s,53s", "KQo,KJo,QJs"],
+            "bubble_factors": [1.0, 2.0],
+            "max_iterations": 100,
+            "num_threads": 2
+        }"#).unwrap();
+        let r1 = run_search_cached(&SearchRequest::from_json(&j1).unwrap(), None, &mut cache);
+        assert!(!r1.cache_hit);
+        let r2 = run_search_cached(&SearchRequest::from_json(&j2).unwrap(), None, &mut cache);
+        assert!(!r2.cache_hit, "different bubble_factors must NOT hit Chip-EV cache");
     }
 }

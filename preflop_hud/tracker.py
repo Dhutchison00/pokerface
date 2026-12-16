@@ -274,7 +274,7 @@ class Hand:
                 or (self.street > 0 and len(live) <= 1 and self.betting_done()))
 
     def _note_reads(self, obs):
-        r = self.reads.setdefault(self.street, {"pot": [], "stacks": {}, "dead": []})
+        r = self.reads.setdefault(self.street, {"pot": [], "stacks": {}, "table_stacks": {}, "dead": []})
         seats = [s for s in obs["seats"] if s["present"]]
         out = sum(s["bet"] or 0.0 for s in seats)
         # once this street's bets are swept (the betting closed but the next card isn't out yet)
@@ -287,11 +287,17 @@ class Hand:
                 r["pot"].append(pot)
             if self.street == 0 and len(r["dead"]) < READS_KEPT and pot - out > -EPS:
                 r["dead"].append(max(0.0, pot - out))      # antes: the pot minus the blinds in front
+        tbl_stacks = r.setdefault("table_stacks", {})
         for s in seats:
-            if s["idx"] in self.players and s["stack"] is not None:
-                lst = r["stacks"].setdefault(s["idx"], [])
-                if len(lst) < READS_KEPT:
-                    lst.append(s["stack"] + (s["bet"] or 0.0))
+            if s["stack"] is not None:
+                tot = s["stack"] + (s["bet"] or 0.0)
+                tlst = tbl_stacks.setdefault(s["idx"], [])
+                if len(tlst) < READS_KEPT:
+                    tlst.append(tot)
+                if s["idx"] in self.players:
+                    lst = r["stacks"].setdefault(s["idx"], [])
+                    if len(lst) < READS_KEPT:
+                        lst.append(tot)
 
     def _bet_possible(self, seat, s):
         """A bet can't be more than the seat had this street (its stack plus chips in front, a
@@ -306,12 +312,13 @@ class Hand:
         return s["bet"] <= total - s["stack"] + max(0.1, 0.03 * total)
 
     def street_start(self, street=None):
-        """{"pot", "stacks": {seat: bb}, "dead"} at the start of a street (medians; None if unread)."""
+        """{"pot", "stacks": {seat: bb}, "table_stacks": {seat: bb}, "dead"} at the start of a street."""
         import statistics
         r = self.reads.get(self.street if street is None else street) or {}
         med = (lambda v: round(statistics.median(v), 2) if v else None)
         return {"pot": med(r.get("pot")), "dead": med(r.get("dead")),
-                "stacks": {i: med(v) for i, v in (r.get("stacks") or {}).items() if v}}
+                "stacks": {i: med(v) for i, v in (r.get("stacks") or {}).items() if v},
+                "table_stacks": {i: med(v) for i, v in (r.get("table_stacks") or {}).items() if v}}
 
     def _unfold_seat(self, seat):
         """Undo a false-positive fold on `seat` (hero or villain) once live frames prove it is still in."""

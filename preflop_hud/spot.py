@@ -117,11 +117,18 @@ def derive_spot(st) -> dict:
 
     hero_i = order.index(0)
     hero_p = player(0)
+    table_stacks = {
+        pos[seat]: round((by_idx[seat].stack or 0.0) + by_idx[seat].bet, 3)
+        for seat in order
+        if (by_idx[seat].stack is not None or by_idx[seat].bet > 0)
+        and ((by_idx[seat].stack or 0.0) + by_idx[seat].bet) > 0
+    }
     spot.update({
         "hero_pos": pos[0], "n_players": n, "positions": {str(k): v for k, v in pos.items()},
         "button_seat": btn_seat, "sb_seat": sb_seat, "bb_seat": bb_seat, "blind_source": source,
         "pot": round(pot, 3), "dead": round(dead, 3), "ante_bb": round(st.ante / st.bb, 4),
         "sb_bb": round(sb_amt, 3), "hero": hero_p, "hero_total": hero_p["total"],
+        "table_stacks": table_stacks,
     })
     if not (st.hero_cards and st.hero_cards.get("ranks")):
         spot["notes"].append("No hole cards visible for hero")

@@ -617,6 +617,7 @@ pub(crate) struct ExactHuGame {
     eff_stack: i32,
     rake_pct: f64,
     rake_cap: i32,
+    bubble_factors: [f64; 2],
     combos: [Vec<(u16, f32)>; 2],
     cards: [Vec<(u8, u8)>; 2],
     init_weights: [Vec<f32>; 2],
@@ -1285,6 +1286,7 @@ impl ExactHuGame {
             eff_stack,
             rake_pct: req.rake_pct,
             rake_cap: req.rake_cap_chips,
+            bubble_factors: [req.bubble_factor(0), req.bubble_factor(1)],
             combos,
             cards,
             init_weights,
@@ -1611,6 +1613,7 @@ impl ExactHuGame {
             eff_stack,
             rake_pct: base.rake_pct,
             rake_cap: base.rake_cap,
+            bubble_factors: base.bubble_factors,
             combos,
             cards: base.cards.clone(),
             init_weights,
@@ -1634,15 +1637,37 @@ impl ExactHuGame {
     }
 
     #[inline]
-    fn payoffs(&self, inv: [i32; 2], traverser: usize) -> (f64, f64, f64) {
-        let pot = (self.starting_pot + inv[0] + inv[1]) as f64;
-        let rake = if self.rake_pct > 0.0 {
-            (pot * self.rake_pct).min(self.rake_cap as f64)
+    fn payoffs_raw(
+        starting_pot: i32,
+        rake_pct: f64,
+        rake_cap: i32,
+        bf: f64,
+        inv: [i32; 2],
+        traverser: usize,
+    ) -> (f64, f64, f64) {
+        let pot = (starting_pot + inv[0] + inv[1]) as f64;
+        let rake = if rake_pct > 0.0 {
+            (pot * rake_pct).min(rake_cap as f64)
         } else {
             0.0
         };
         let my_inv = inv[traverser] as f64;
-        (pot - rake - my_inv, 0.5 * (pot - rake) - my_inv, -my_inv)
+        let win_p = pot - rake - my_inv;
+        let tie_p = crate::search::apply_bubble_factor(0.5 * (pot - rake) - my_inv, bf);
+        let lose_p = -my_inv * bf;
+        (win_p, tie_p, lose_p)
+    }
+
+    #[inline]
+    fn payoffs(&self, inv: [i32; 2], traverser: usize) -> (f64, f64, f64) {
+        Self::payoffs_raw(
+            self.starting_pot,
+            self.rake_pct,
+            self.rake_cap,
+            self.bubble_factors[traverser],
+            inv,
+            traverser,
+        )
     }
 
     #[inline]
@@ -1681,6 +1706,7 @@ impl ExactHuGame {
         starting_pot: i32,
         rake_pct: f64,
         rake_cap: i32,
+        bf: f64,
         cards: &[Vec<(u8, u8)>; 2],
         same_opp: &[Vec<u16>; 2],
         nid: u32,
@@ -1696,28 +1722,13 @@ impl ExactHuGame {
         let n_trav = cards[traverser].len();
         match topo.nodes[nid as usize] {
             ExactNode::TerminalFold { winner, inv } => {
-                let pot = (starting_pot + inv[0] + inv[1]) as f64;
-                let rake = if rake_pct > 0.0 {
-                    (pot * rake_pct).min(rake_cap as f64)
-                } else {
-                    0.0
-                };
-                let pay = if winner as usize == traverser {
-                    pot - rake - inv[traverser] as f64
-                } else {
-                    -(inv[traverser] as f64)
-                };
+                let (win_p, _, lose_p) = Self::payoffs_raw(starting_pot, rake_pct, rake_cap, bf, inv, traverser);
+                let pay = if winner as usize == traverser { win_p } else { lose_p };
                 let opp_r = if traverser == 0 { r1 } else { r0 };
                 eval_fold_side(Some(tbl), traverser, opp_r, cards, same_opp, pay, &mut out_ev[..n_trav]);
             }
             ExactNode::TerminalShowdown { inv } => {
-                let pot = (starting_pot + inv[0] + inv[1]) as f64;
-                let rake = if rake_pct > 0.0 {
-                    (pot * rake_pct).min(rake_cap as f64)
-                } else {
-                    0.0
-                };
-                let my_inv = inv[traverser] as f64;
+                let (win_p, tie_p, lose_p) = Self::payoffs_raw(starting_pot, rake_pct, rake_cap, bf, inv, traverser);
                 let opp_r = if traverser == 0 { r1 } else { r0 };
                 eval_showdown_side(
                     tbl,
@@ -1725,9 +1736,9 @@ impl ExactHuGame {
                     opp_r,
                     cards,
                     same_opp,
-                    pot - rake - my_inv,
-                    0.5 * (pot - rake) - my_inv,
-                    -my_inv,
+                    win_p,
+                    tie_p,
+                    lose_p,
                     &mut out_ev[..n_trav],
                 );
             }
@@ -1769,13 +1780,13 @@ impl ExactHuGame {
                         let cev = &mut cur.child_evs[a][..np];
                         if p == 0 {
                             Self::river_cfr(
-                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap,
+                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap, bf,
                                 cards, same_opp, kids[a], traverser, next_r, r1, avg_weight,
                                 pos_d, neg_d, rest, cev,
                             );
                         } else {
                             Self::river_cfr(
-                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap,
+                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap, bf,
                                 cards, same_opp, kids[a], traverser, r0, next_r, avg_weight,
                                 pos_d, neg_d, rest, cev,
                             );
@@ -1821,13 +1832,13 @@ impl ExactHuGame {
                         }
                         if p == 0 {
                             Self::river_cfr(
-                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap,
+                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap, bf,
                                 cards, same_opp, kids[a], traverser, next_r, r1, avg_weight,
                                 pos_d, neg_d, rest, tmp_ev,
                             );
                         } else {
                             Self::river_cfr(
-                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap,
+                                topo, regrets, avg_strat, tbl, starting_pot, rake_pct, rake_cap, bf,
                                 cards, same_opp, kids[a], traverser, r0, next_r, avg_weight,
                                 pos_d, neg_d, rest, tmp_ev,
                             );
@@ -1895,6 +1906,7 @@ impl ExactHuGame {
                 let starting_pot = self.starting_pot;
                 let rake_pct = self.rake_pct;
                 let rake_cap = self.rake_cap;
+                let bf = self.bubble_factors[traverser];
                 let tables = &self.tables;
                 let cards = &self.cards;
                 let same_opp = &self.same_opp;
@@ -1943,6 +1955,7 @@ impl ExactHuGame {
                             starting_pot,
                             rake_pct,
                             rake_cap,
+                            bf,
                             cards,
                             same_opp,
                             0,
@@ -2071,6 +2084,7 @@ impl ExactHuGame {
         starting_pot: i32,
         rake_pct: f64,
         rake_cap: i32,
+        bf: f64,
         cards: &[Vec<(u8, u8)>; 2],
         same_opp: &[Vec<u16>; 2],
         nid: u32,
@@ -2083,30 +2097,15 @@ impl ExactHuGame {
         let n_trav = cards[traverser].len();
         match topo.nodes[nid as usize] {
             ExactNode::TerminalFold { winner, inv } => {
-                let pot = (starting_pot + inv[0] + inv[1]) as f64;
-                let rake = if rake_pct > 0.0 {
-                    (pot * rake_pct).min(rake_cap as f64)
-                } else {
-                    0.0
-                };
-                let pay = if winner as usize == traverser {
-                    pot - rake - inv[traverser] as f64
-                } else {
-                    -(inv[traverser] as f64)
-                };
+                let (win_p, _, lose_p) = Self::payoffs_raw(starting_pot, rake_pct, rake_cap, bf, inv, traverser);
+                let pay = if winner as usize == traverser { win_p } else { lose_p };
                 eval_fold_side(Some(tbl), traverser, opp_r, cards, same_opp, pay, &mut out_ev[..n_trav]);
             }
             ExactNode::TerminalShowdown { inv } => {
-                let pot = (starting_pot + inv[0] + inv[1]) as f64;
-                let rake = if rake_pct > 0.0 {
-                    (pot * rake_pct).min(rake_cap as f64)
-                } else {
-                    0.0
-                };
-                let my_inv = inv[traverser] as f64;
+                let (win_p, tie_p, lose_p) = Self::payoffs_raw(starting_pot, rake_pct, rake_cap, bf, inv, traverser);
                 eval_showdown_side(
                     tbl, traverser, opp_r, cards, same_opp,
-                    pot - rake - my_inv, 0.5 * (pot - rake) - my_inv, -my_inv, &mut out_ev[..n_trav],
+                    win_p, tie_p, lose_p, &mut out_ev[..n_trav],
                 );
             }
             ExactNode::Chance { .. } => unreachable!(),
@@ -2135,7 +2134,7 @@ impl ExactHuGame {
                     for a in 0..na {
                         let cev = &mut cur.child_evs[a][..np];
                         Self::eval_river_avg(
-                            topo, avg_strat, regrets, tbl, starting_pot, rake_pct, rake_cap,
+                            topo, avg_strat, regrets, tbl, starting_pot, rake_pct, rake_cap, bf,
                             cards, same_opp, kids[a], traverser, opp_r, best_response,
                             rest, cev,
                         );
@@ -2179,7 +2178,7 @@ impl ExactHuGame {
                             continue;
                         }
                         Self::eval_river_avg(
-                            topo, avg_strat, regrets, tbl, starting_pot, rake_pct, rake_cap,
+                            topo, avg_strat, regrets, tbl, starting_pot, rake_pct, rake_cap, bf,
                             cards, same_opp, kids[a], traverser, next_r, best_response,
                             rest, tmp_ev,
                         );
@@ -2309,6 +2308,7 @@ impl ExactHuGame {
                             self.starting_pot,
                             self.rake_pct,
                             self.rake_cap,
+                            self.bubble_factors[traverser],
                             &self.cards,
                             &self.same_opp,
                             0,
@@ -4000,5 +4000,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_bubble_factor_tightens_calls_and_widens_pressure() {
+        // Exact analytical Clairvoyance River spot on Ks9d4c2h7s (pot=10bb, stacks=15bb):
+        //   OOP (P0): AA (6 value) + 65o,53o (24 pure air, zero pairs/straights/flushes) = 30 combos.
+        //   IP  (P1): KQo,KJo,KTo (36 identical bluff-catchers, zero blockers with OOP).
+        // Analytical Nash equilibrium for a 100% pot bet (10bb into 10bb):
+        //   * Chip EV [1.0, 1.0]: IP needs 33.3% eq -> OOP bets (6+3)/30 = 30.0%; IP calls 50.0%.
+        //   * ICM     [1.5, 2.0]: IP needs 50.0% eq -> OOP bets (6+6)/30 = 40.0% (+10%);
+        //                         OOP bluff risks 15 to win 10 -> IP calls 40.0% (-10%).
+        let make_req = |oop_r: &str, bfs: &str, actions: &str| {
+            let j = Json::parse(&format!(
+                r#"{{
+                    "board": "Ks9d4c2h7s",
+                    "starting_pot_bb": 10.0,
+                    "stacks_bb": [15.0, 15.0],
+                    "ranges": ["{oop_r}", "KQo,KJo,KTo"],
+                    "bubble_factors": {bfs},
+                    "menu": {{"bet_pcts": [100.0], "raise_pcts": [], "bet_allin": false, "raise_allin": false, "max_raises": 1}},
+                    "actions": {actions},
+                    "safe_resolve": false,
+                    "max_iterations": 600,
+                    "num_threads": 2
+                }}"#
+            ))
+            .unwrap();
+            SearchRequest::from_json(&j).unwrap()
+        };
+
+        let oop_wide = "AA,65o,53o";
+        let cev_oop = crate::search::run_search(&make_req(oop_wide, "[1.0, 1.0]", "[]"), None);
+        let icm_oop = crate::search::run_search(&make_req(oop_wide, "[1.5, 2.0]", "[]"), None);
+        let bet_c = cev_oop.range_freqs[cev_oop.actions.iter().position(|a| a.kind == ActionKind::Bet).unwrap()];
+        let bet_i = icm_oop.range_freqs[icm_oop.actions.iter().position(|a| a.kind == ActionKind::Bet).unwrap()];
+        assert!(
+            (bet_c - 0.30).abs() < 0.03 && (bet_i - 0.40).abs() < 0.03,
+            "OOP bet% must shift from ~30% (ChipEV) to ~40% (BF=[1.5,2.0]): cev={:.3} icm={:.3}",
+            bet_c,
+            bet_i
+        );
+
+        let cev_ip = crate::search::run_search(&make_req(oop_wide, "[1.0, 1.0]", r#"[{"kind":"bet","to_bb":10.0}]"#), None);
+        let icm_ip = crate::search::run_search(&make_req(oop_wide, "[1.5, 2.0]", r#"[{"kind":"bet","to_bb":10.0}]"#), None);
+        let call_c = cev_ip.range_freqs[cev_ip.actions.iter().position(|a| a.kind == ActionKind::Call).unwrap()];
+        let call_i = icm_ip.range_freqs[icm_ip.actions.iter().position(|a| a.kind == ActionKind::Call).unwrap()];
+        assert!(
+            (call_c - 0.50).abs() < 0.03 && (call_i - 0.40).abs() < 0.03,
+            "IP call% must tighten from ~50% (ChipEV) to ~40% (BF=[1.5,2.0]): cev={:.3} icm={:.3}",
+            call_c,
+            call_i
+        );
+
+        // Pure chip-leader bully spot [1.0, 2.0]: AA (6) + 65s (4) = 40% air (between 33.3% and 50%).
+        // Chip EV: IP calls ~50%. ICM [1.0, 2.0]: IP cannot meet 50% threshold -> folds ~100%!
+        let oop_bully = "AA,65s";
+        let bully_c = crate::search::run_search(&make_req(oop_bully, "[1.0, 1.0]", r#"[{"kind":"bet","to_bb":10.0}]"#), None);
+        let bully_i = crate::search::run_search(&make_req(oop_bully, "[1.0, 2.0]", r#"[{"kind":"bet","to_bb":10.0}]"#), None);
+        let bc = bully_c.range_freqs[bully_c.actions.iter().position(|a| a.kind == ActionKind::Call).unwrap()];
+        let bi = bully_i.range_freqs[bully_i.actions.iter().position(|a| a.kind == ActionKind::Call).unwrap()];
+        assert!(
+            bc > 0.40 && bi < 0.05,
+            "chip-leader [1.0,2.0] bully spot must collapse IP call% from ~50% to ~0%: cev={:.3} icm={:.3}",
+            bc,
+            bi
+        );
     }
 }

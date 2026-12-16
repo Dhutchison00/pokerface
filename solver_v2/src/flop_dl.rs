@@ -512,6 +512,7 @@ pub(crate) struct FlopDlGame {
     eff_stack: i32,
     rake_pct: f64,
     rake_cap: i32,
+    bubble_factors: [f64; 2],
     combos: [Vec<(u16, f32)>; 2],
     cards: [Vec<(u8, u8)>; 2],
     init_weights: [Vec<f32>; 2],
@@ -1233,6 +1234,7 @@ impl FlopDlGame {
             eff_stack,
             rake_pct: req.rake_pct,
             rake_cap: req.rake_cap_chips,
+            bubble_factors: [req.bubble_factor(0), req.bubble_factor(1)],
             combos,
             cards,
             init_weights,
@@ -1649,6 +1651,8 @@ impl FlopDlGame {
                 let pot_net = pot_f - self.rake_for_pot(pot_f);
                 let inv0_f = meta.inv[0] as f64;
                 let inv1_f = meta.inv[1] as f64;
+                let bf0 = self.bubble_factors[0];
+                let bf1 = self.bubble_factors[1];
                 let pred_row = &pred_slice[(base_row + local_row) * 2 * b..(base_row + local_row + 1) * 2 * b];
 
                 if has1 {
@@ -1656,6 +1660,7 @@ impl FlopDlGame {
                     let den0 = &sc.gpu_den0[off0..off0 + n0];
                     let eq0 = &sc.gpu_eq0[off0..off0 + n0];
                     let bkt0 = &sc.gpu_bkt0[off0..off0 + n0];
+                    let inv_pot = 1.0 / pot_net.max(1.0);
                     for i in 0..n0 {
                         let (c1, c2) = self.cards[0][i];
                         let d = den0[i];
@@ -1664,7 +1669,13 @@ impl FlopDlGame {
                         } else {
                             let dv = pred_row[bkt0[i] as usize] as f64;
                             let u_turn = eq0[i] * pot_net + pot_f * dv;
-                            sc.cfv0_tmp[i] = (u_turn - inv0_f) * d;
+                            let net = if bf0 > 1.0 + 1e-9 {
+                                let p_win = (u_turn * inv_pot).clamp(0.0, 1.0);
+                                u_turn - inv0_f - (1.0 - p_win) * inv0_f * (bf0 - 1.0)
+                            } else {
+                                u_turn - inv0_f
+                            };
+                            sc.cfv0_tmp[i] = net * d;
                         }
                     }
                     let dst0 = &mut sc.leaf_cfv0[l];
@@ -1684,6 +1695,7 @@ impl FlopDlGame {
                     let den1 = &sc.gpu_den1[off1..off1 + n1];
                     let eq1 = &sc.gpu_eq1[off1..off1 + n1];
                     let bkt1 = &sc.gpu_bkt1[off1..off1 + n1];
+                    let inv_pot = 1.0 / pot_net.max(1.0);
                     for j in 0..n1 {
                         let (c1, c2) = self.cards[1][j];
                         let d = den1[j];
@@ -1692,7 +1704,13 @@ impl FlopDlGame {
                         } else {
                             let dv = pred_row[b + bkt1[j] as usize] as f64;
                             let u_turn = eq1[j] * pot_net + pot_f * dv;
-                            sc.cfv1_tmp[j] = (u_turn - inv1_f) * d;
+                            let net = if bf1 > 1.0 + 1e-9 {
+                                let p_win = (u_turn * inv_pot).clamp(0.0, 1.0);
+                                u_turn - inv1_f - (1.0 - p_win) * inv1_f * (bf1 - 1.0)
+                            } else {
+                                u_turn - inv1_f
+                            };
+                            sc.cfv1_tmp[j] = net * d;
                         }
                     }
                     let dst1 = &mut sc.leaf_cfv1[l];
@@ -1914,6 +1932,9 @@ impl FlopDlGame {
                     let pot_net = pot_f - self.rake_for_pot(pot_f);
                     let inv0_f = meta.inv[0] as f64;
                     let inv1_f = meta.inv[1] as f64;
+                    let bf0 = self.bubble_factors[0];
+                    let bf1 = self.bubble_factors[1];
+                    let inv_pot = 1.0 / pot_net.max(1.0);
                     let pred_row = &sc.pred_batch[row * 2 * b..(row + 1) * 2 * b];
 
                     // OOP CFV against actual IP reach (`has1`; if IP had 0 reach, OOP CFV is 0!).
@@ -1926,7 +1947,13 @@ impl FlopDlGame {
                             } else {
                                 let dv = pred_row[sc.bkt0[ai][i] as usize] as f64;
                                 let u_turn = sc.eq0[ai][i] * pot_net + pot_f * dv;
-                                sc.cfv0_tmp[i] = (u_turn - inv0_f) * d;
+                                let net = if bf0 > 1.0 + 1e-9 {
+                                    let p_win = (u_turn * inv_pot).clamp(0.0, 1.0);
+                                    u_turn - inv0_f - (1.0 - p_win) * inv0_f * (bf0 - 1.0)
+                                } else {
+                                    u_turn - inv0_f
+                                };
+                                sc.cfv0_tmp[i] = net * d;
                             }
                         }
                         let dst0 = &mut sc.leaf_cfv0[l];
@@ -1951,7 +1978,13 @@ impl FlopDlGame {
                             } else {
                                 let dv = pred_row[b + sc.bkt1[ai][j] as usize] as f64;
                                 let u_turn = sc.eq1[ai][j] * pot_net + pot_f * dv;
-                                sc.cfv1_tmp[j] = (u_turn - inv1_f) * d;
+                                let net = if bf1 > 1.0 + 1e-9 {
+                                    let p_win = (u_turn * inv_pot).clamp(0.0, 1.0);
+                                    u_turn - inv1_f - (1.0 - p_win) * inv1_f * (bf1 - 1.0)
+                                } else {
+                                    u_turn - inv1_f
+                                };
+                                sc.cfv1_tmp[j] = net * d;
                             }
                         }
                         let dst1 = &mut sc.leaf_cfv1[l];
@@ -2059,15 +2092,19 @@ impl FlopDlGame {
             if h1 {
                 let den0 = valid_opp_denom(0, &sd_r1[s], &self.cards, &self.same_opp);
                 let inv0 = inv[0] as f64;
+                let bf0 = self.bubble_factors[0];
                 for i in 0..n0 {
-                    out0[s][i] = ((tot0[ai][i] * inv990) * pot_net - inv0 * den0[i]) as f32;
+                    let eq_w = tot0[ai][i] * inv990;
+                    out0[s][i] = (eq_w * (pot_net - inv0) - (den0[i] - eq_w) * inv0 * bf0) as f32;
                 }
             }
             if h0 {
                 let den1 = valid_opp_denom(1, &sd_r0[s], &self.cards, &self.same_opp);
                 let inv1 = inv[1] as f64;
+                let bf1 = self.bubble_factors[1];
                 for j in 0..n1 {
-                    out1[s][j] = ((tot1[ai][j] * inv990) * pot_net - inv1 * den1[j]) as f32;
+                    let eq_w = tot1[ai][j] * inv990;
+                    out1[s][j] = (eq_w * (pot_net - inv1) - (den1[j] - eq_w) * inv1 * bf1) as f32;
                 }
             }
         }
@@ -2098,7 +2135,7 @@ impl FlopDlGame {
                 let pay = if winner as usize == traverser {
                     pot_net - my_inv
                 } else {
-                    -my_inv
+                    -my_inv * self.bubble_factors[traverser]
                 };
                 let opp_r = if traverser == 0 { r1 } else { r0 };
                 let mut ev = vec![0.0f32; n_trav];
@@ -2233,7 +2270,7 @@ impl FlopDlGame {
                 let pay = if winner as usize == traverser {
                     pot_net - my_inv
                 } else {
-                    -my_inv
+                    -my_inv * self.bubble_factors[traverser]
                 };
                 let mut ev = vec![0.0f32; n_trav];
                 eval_fold_side(None, traverser, opp_r, &self.cards, &self.same_opp, pay, &mut ev);
@@ -2716,6 +2753,7 @@ impl FlopDlGame {
             eff_stack: base.eff_stack,
             rake_pct: base.rake_pct,
             rake_cap: base.rake_cap,
+            bubble_factors: base.bubble_factors,
             combos,
             cards: base.cards.clone(),
             init_weights,

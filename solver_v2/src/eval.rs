@@ -358,54 +358,55 @@ pub fn settle_showdown(
     // First determine uncalled excess returned to any single highest active investor.
     let mut won = [0.0f64; 8];
     let mut prev = 0.0f64;
-    let mut contested_pot = dead_pot;
 
-    // Distribute slices.
-    let mut slice_pots = [0.0f64; 8];
-    let mut slice_masks = [0u8; 8];
+    // Distribute slices (up to 1 main-pot `dead_pot` slice + 8 side-pot investment levels).
+    let mut slice_pots = [0.0f64; 9];
+    let mut slice_masks = [0u8; 9];
     let mut n_slices = 0usize;
 
-    // Handle zero-investment active players with dead pot (e.g. postflop subgame start).
-    if n_levels == 0 && dead_pot > 0.0 {
+    // Prior-street `dead_pot` is ALWAYS contested by ALL remaining `active_mask` players,
+    // including any player who entered the street already all-in (`investments[p] == 0.0`)
+    // while deeper players bet into a postflop side pot (`investments[q] > 0.0`).
+    if dead_pot > 0.0 {
         slice_pots[0] = dead_pot;
         slice_masks[0] = active_mask;
         n_slices = 1;
-    } else {
-        for li in 0..n_levels {
-            let cap = levels[li];
-            if cap <= prev + 1e-9 {
-                continue;
-            }
-            let mut slice = if n_slices == 0 { dead_pot } else { 0.0 };
-            let mut elig_mask: u8 = 0;
-            for p in 0..num_players {
-                if investments[p] > prev {
-                    slice += (investments[p].min(cap)) - prev;
-                }
-                if (active_mask >> p) & 1 != 0 && investments[p] + 1e-9 >= cap {
-                    elig_mask |= 1u8 << p;
-                }
-            }
-            if elig_mask.count_ones() == 1 {
-                // Uncalled excess bet returned directly, not raked.
-                let solo = elig_mask.trailing_zeros() as usize;
-                won[solo] += slice;
-            } else if slice > 0.0 {
-                slice_pots[n_slices] = slice;
-                slice_masks[n_slices] = elig_mask;
-                n_slices += 1;
-            }
-            prev = cap;
-        }
-        // Any chips from folded players above the highest active cap (rare/impossible in legal play,
-        // included for safety) go to the highest active tier.
-        for p in 0..num_players {
-            if investments[p] > prev + 1e-9 && n_slices > 0 {
-                slice_pots[n_slices - 1] += investments[p] - prev;
-            }
-        }
-        contested_pot = slice_pots[..n_slices].iter().sum();
     }
+
+    for li in 0..n_levels {
+        let cap = levels[li];
+        if cap <= prev + 1e-9 {
+            continue;
+        }
+        let mut slice = 0.0f64;
+        let mut elig_mask: u8 = 0;
+        for p in 0..num_players {
+            if investments[p] > prev {
+                slice += (investments[p].min(cap)) - prev;
+            }
+            if (active_mask >> p) & 1 != 0 && investments[p] + 1e-9 >= cap {
+                elig_mask |= 1u8 << p;
+            }
+        }
+        if elig_mask.count_ones() == 1 {
+            // Uncalled excess bet returned directly, not raked.
+            let solo = elig_mask.trailing_zeros() as usize;
+            won[solo] += slice;
+        } else if slice > 0.0 {
+            slice_pots[n_slices] = slice;
+            slice_masks[n_slices] = elig_mask;
+            n_slices += 1;
+        }
+        prev = cap;
+    }
+    // Any chips from folded players above the highest active cap (rare/impossible in legal play,
+    // included for safety) go to the highest active tier.
+    for p in 0..num_players {
+        if investments[p] > prev + 1e-9 && n_slices > 0 {
+            slice_pots[n_slices - 1] += investments[p] - prev;
+        }
+    }
+    let contested_pot: f64 = slice_pots[..n_slices].iter().sum();
 
     let rake = if saw_flop && rake_pct > 0.0 && contested_pot > 0.0 {
         (contested_pot * rake_pct).min(rake_cap)
@@ -517,5 +518,27 @@ mod tests {
         // Pot 200, 5% rake = 10 -> winner nets +90, loser -100.
         assert!((net[0] - 90.0).abs() < 1e-6);
         assert!((net[1] + 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_side_pot_with_preflop_allin_zero_flop_inv() {
+        // P0 went all-in preflop (0 postflop inv); dead_pot = 300 (main pot contested by all 3).
+        // P1 and P2 bet 200 each on the flop (400 side pot contested only by P1 & P2).
+        // P0 has best hand -> wins 300 main pot (net +300); P1 beats P2 -> wins 400 side pot (net +200);
+        // P2 loses 200 (net -200). Total net = +300 == dead_pot.
+        let inv = [0.0, 200.0, 200.0];
+        let ranks = [900, 500, 200];
+        let net = settle_showdown(3, &inv, 300.0, 0b111, &ranks, 0.0, 0.0, true);
+        assert!((net[0] - 300.0).abs() < 1e-6, "P0 must win preflop main pot: {:?}", net);
+        assert!((net[1] - 200.0).abs() < 1e-6, "P1 must win side pot: {:?}", net);
+        assert!((net[2] + 200.0).abs() < 1e-6, "P2 must lose side bet: {:?}", net);
+
+        // Now P1 bets 200 on the flop and P2 folds -> P0 & P1 contest 300 main pot, P1's uncalled 200
+        // is returned unraked. With 5% rake (cap 50), rake is 5% of 300 = 15 (not 25!).
+        let inv_unc = [0.0, 200.0, 0.0];
+        let net_unc = settle_showdown(3, &inv_unc, 300.0, 0b011, &ranks, 0.05, 50.0, true);
+        assert!((net_unc[0] - 285.0).abs() < 1e-6, "P0 wins raked main pot (285): {:?}", net_unc);
+        assert!(net_unc[1].abs() < 1e-6, "P1 uncalled 200 returned unraked (net 0): {:?}", net_unc);
+        assert!(net_unc[2].abs() < 1e-6);
     }
 }
