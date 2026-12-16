@@ -593,13 +593,18 @@ class GtopenStore:
         return index
 
     def get(self, n, grid_stack, dead, tag=""):
-        """tag: modes.gtopen_tag of the current mode; exports of other modes are never used."""
+        """tag: modes.gtopen_tag of the current mode; exports of other modes are never used.
+        Prefers an exact stack match, falling back to the nearest exported stack (within 45%)
+        so sparse ICM ladders (`10/20/35/50bb`) and deep stacks (`150/200/300bb`) always resolve."""
         self._refresh()
         best = None
         for (fn, fs, fd, fl, ft, path) in self._index:
-            if fn != n or fs != grid_stack or ft != tag or abs(fd - dead) > self.tol:
+            if fn != n or ft != tag or abs(fd - dead) > self.tol:
                 continue
-            rank = (abs(fd - dead), not fl)          # nearest antes first, then the game with limps
+            rel = abs(fs - grid_stack) / max(float(grid_stack), 1.0)
+            if fs != grid_stack and rel > 0.45:
+                continue
+            rank = (fs != grid_stack, rel, abs(fd - dead), not fl)
             if best is None or rank < best[0]:
                 best = (rank, path)
         if best is None:

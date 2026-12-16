@@ -17,25 +17,38 @@ DEFAULT_LAYOUT = {
     # other table themes, tried as well (the largest blob wins): red, which wraps around hue 0
     "felt_hsv_extra": [[[[0, 120, 50], [8, 255, 255]], [[172, 120, 50], [180, 255, 255]]]],
     "seats": [
-        # stack: where the "19.7 BB" text sits.   bet: where that seat's bet chips land
-        {"stack": [0.540, 1.100], "bet": [0.420, 0.680]},   # 0 hero, bottom centre
-        {"stack": [0.095, 0.923], "bet": [0.250, 0.750]},   # 1 bottom left
-        {"stack": [-0.060, 0.448], "bet": [0.170, 0.410]},  # 2 left
-        {"stack": [0.062, 0.051], "bet": [0.292, 0.157]},   # 3 top left
-        {"stack": [0.456, -0.087], "bet": [0.450, 0.120]},  # 4 top centre
-        {"stack": [0.933, 0.051], "bet": [0.708, 0.157]},   # 5 top right
-        {"stack": [1.056, 0.452], "bet": [0.830, 0.410]},   # 6 right
-        {"stack": [0.900, 0.925], "bet": [0.750, 0.750]},   # 7 bottom right
+        # stack: where the "19.7 BB" text sits.   bet: where that seat's bet chips land.
+        # btn: where the white "D" dealer button sits when that seat is on the button.
+        {"stack": [0.540, 1.100], "bet": [0.420, 0.680], "btn": [0.420, 0.846]},   # 0 hero, bottom centre
+        {"stack": [0.095, 0.923], "bet": [0.250, 0.750], "btn": [0.267, 0.850]},   # 1 bottom left
+        {"stack": [-0.060, 0.448], "bet": [0.170, 0.410], "btn": [0.067, 0.576]},  # 2 left
+        {"stack": [0.062, 0.051], "bet": [0.292, 0.157], "btn": [0.233, 0.031]},   # 3 top left
+        {"stack": [0.456, -0.087], "bet": [0.450, 0.120], "btn": [0.552, 0.027]},  # 4 top centre
+        {"stack": [0.933, 0.051], "bet": [0.708, 0.157], "btn": [0.760, 0.031]},   # 5 top right
+        {"stack": [1.056, 0.452], "bet": [0.830, 0.410], "btn": [0.927, 0.576]},   # 6 right
+        {"stack": [0.900, 0.925], "bet": [0.750, 0.750], "btn": [0.727, 0.849]},   # 7 bottom right
     ],
-    # the app's 6-seat table puts its side seats lower (beside the bottom of the felt), where no 8-seat
-    # anchor reaches: each frame takes the layout that has more stacks next to its anchors (8 on a tie)
+    # alternate seat layouts: each frame takes the layout whose anchors match the most stacks,
+    # breaking ties by total distance to those stacks (first layout wins an exact tie).
+    # 1) 6-seat table: side seats sit lower (beside the bottom of the felt).
+    # 2) 8-seat cash table: shorter felt (fh/fw ~ 0.419 vs 0.444), so bottom seats sit lower and
+    #    side seats sit closer to the felt edges.
     "seats_alt": [[
-        {"stack": [0.540, 1.100], "bet": [0.420, 0.680]},   # 0 hero, bottom centre
-        {"stack": [0.002, 0.748], "bet": [0.200, 0.620]},   # 1 left, low
-        {"stack": [0.045, 0.099], "bet": [0.292, 0.157]},   # 2 top left
-        {"stack": [0.456, -0.087], "bet": [0.450, 0.120]},  # 3 top centre
-        {"stack": [0.949, 0.099], "bet": [0.708, 0.157]},   # 4 top right
-        {"stack": [0.993, 0.750], "bet": [0.800, 0.620]},   # 5 right, low
+        {"stack": [0.540, 1.100], "bet": [0.420, 0.680], "btn": [0.420, 0.846]},   # 0 hero, bottom centre
+        {"stack": [0.002, 0.748], "bet": [0.200, 0.620], "btn": [0.171, 0.807]},   # 1 left, low
+        {"stack": [0.045, 0.099], "bet": [0.292, 0.157], "btn": [0.233, 0.050]},   # 2 top left
+        {"stack": [0.456, -0.087], "bet": [0.450, 0.120], "btn": [0.552, 0.027]},  # 3 top centre
+        {"stack": [0.949, 0.099], "bet": [0.708, 0.157], "btn": [0.760, 0.050]},   # 4 top right
+        {"stack": [0.993, 0.750], "bet": [0.800, 0.620], "btn": [0.829, 0.807]},   # 5 right, low
+    ], [
+        {"stack": [0.541, 1.212], "bet": [0.480, 0.746], "btn": [0.409, 0.850]},   # 0 hero, bottom centre
+        {"stack": [0.087, 1.007], "bet": [0.245, 0.745], "btn": [0.260, 0.850]},   # 1 bottom left
+        {"stack": [-0.012, 0.478], "bet": [0.170, 0.423], "btn": [0.121, 0.617]},  # 2 left
+        {"stack": [0.060, 0.053], "bet": [0.241, 0.173], "btn": [0.233, 0.035]},   # 3 top left
+        {"stack": [0.465, -0.076], "bet": [0.450, 0.130], "btn": [0.552, 0.030]},  # 4 top centre
+        {"stack": [0.947, 0.059], "bet": [0.734, 0.171], "btn": [0.760, 0.035]},   # 5 top right
+        {"stack": [1.020, 0.481], "bet": [0.830, 0.423], "btn": [0.879, 0.617]},   # 6 right
+        {"stack": [0.920, 1.013], "bet": [0.739, 0.745], "btn": [0.740, 0.850]},   # 7 bottom right
     ]],
     # hero hole-card area
     "hero_cards": [0.44, 0.76, 0.61, 1.00],          # u0, v0, u1, v1

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 
 from . import lines as L
@@ -34,6 +35,42 @@ MULTIWAY_NOTE = ("Multiway pot: GTOpen prices flops with 3 or more players at ra
                  "play, so calling ranges come out too wide, the blinds' most of all")
 V2_FOURPLUS_NOTE = ("4+ way pot: solver_v2 blueprint plays out up to 3-way postflop; 4+ way flops are "
                     "priced by showdown equity")
+EXPLOIT_PREFLOP_NOTE = "Exploit profile: no exploit preflop chart installed for this spot yet, showing GTO"
+ICM_EXPLOIT_PREFLOP_NOTE = "ICM stage active: preflop uses ICM equilibrium chart (Exploit preflop is Chip EV)"
+
+
+def _is_exploit_v2(chart) -> bool:
+    if chart is None:
+        return False
+    m = getattr(chart, "meta", None) or {}
+    if str(m.get("profile") or "").lower() in ("exploit", "soft_pool", "limp_station", "station"):
+        return True
+    p = os.path.basename(getattr(chart, "path", "") or "").lower()
+    return any(tok in p for tok in ("exploit", "soft_pool", "limp_station"))
+
+
+def _v2_max_postflop(chart) -> int:
+    """Return max postflop players natively solved by a `solver_v2` preflop chart (5 for `_5w`)."""
+    if chart is None:
+        return 3
+    m = getattr(chart, "meta", None) or {}
+    if m.get("max_postflop"):
+        return int(m["max_postflop"])
+    n_p = int(m.get("n") or 8)
+    fn = os.path.basename(getattr(chart, "path", "") or "").lower()
+    if "_5w" in fn or "5w_" in fn:
+        return min(n_p, 5)
+    if n_p <= 4:
+        return n_p
+    return 3
+
+
+def _join_notes(*parts):
+    out = []
+    for p in parts:
+        if p and p not in out:
+            out.append(p)
+    return ". ".join(out) or None
 
 SPOT_LABEL = {"RFI": "first in", "VS_OPEN": "vs open", "VS_SHOVE": "vs all-in", "VS_3BET": "vs 3-bet",
               "LIMPED": "vs limp"}
@@ -69,12 +106,12 @@ class SolvedCharts:
     def __init__(self, iters=1500, gtopen_dir=None, v2_dir=None, preflop_lib_dir=None):
         from .gtopen import GtopenStore, OUT_DIR
         from .preflop_library import ExactPreflopLibrary
-        from .solver_v2 import SolverV2ChartStore, DATA_DIR as V2_DATA_DIR
+        from .solver_v2 import SolverV2ChartStore
         self.iters = iters
         self.stores = {}                                    # HUD solver cache per mode tag
         self.store = self._store(None)                      # tournament chip EV
         self.gtopen = GtopenStore(gtopen_dir or OUT_DIR)   # precomputed GTOpen charts
-        self.v2_charts = SolverV2ChartStore(v2_dir or V2_DATA_DIR)  # solver_v2 multiway preflop charts
+        self.v2_charts = SolverV2ChartStore(v2_dir)         # solver_v2 multiway preflop charts
         # Isolate preflop_lib when a caller passes a custom `gtopen_dir` (e.g. unit tests using a tmp dir).
         lib_dir = preflop_lib_dir if preflop_lib_dir is not None else (gtopen_dir if gtopen_dir is not None else None)
         self.preflop_lib = ExactPreflopLibrary(lib_dir)     # M3 exact GPU multi-sizing preflop library
@@ -337,22 +374,28 @@ class SolvedCharts:
                         and not spot.get("hero_opened") and spot.get("hero", {}).get("bet", 0) <= 1.0)
         chip_ev_note = ("ICM: no solve for this spot at this stage, showing chip EV"
                         if game["icm_stage"] else None)
+        want_exploit = game.get("profile") == "exploit"
         live = (t == "RFI" and eff < LIVE_RFI_MAX) or (first_in_jam and eff <= LIVE_VS_JAM_MAX)
         if live and game["icm_stage"]:
             # short-stack jam/fold spots are where ICM matters most: an ICM export beats the
-            # chip-EV live solve with the real stacks
+            # chip-EV live solve with the real stacks (and takes priority over Chip-EV exploit)
             key = self._key(spot)
             ch = self._grid_chart(spot, game, key, gtopen_only=True)[0] if key else None
+            if ch is not None:
+                return ch, None
+        if live and want_exploit and not game["icm_stage"]:
+            key = self._key(spot)
+            ch = self._grid_chart(spot, game, key, v2_exploit_only=True)[0] if key else None
             if ch is not None:
                 return ch, None
         if t == "RFI" and eff < LIVE_RFI_MAX:
             ch = self._live_rfi(spot, game)
             if ch:
-                ch["note"] = chip_ev_note
+                ch["note"] = _join_notes(chip_ev_note, EXPLOIT_PREFLOP_NOTE if want_exploit else None)
             return ch, None
         if first_in_jam and eff <= LIVE_VS_JAM_MAX:
             ch = self._live_vs_jam(spot, game)
-            ch["note"] = chip_ev_note
+            ch["note"] = _join_notes(chip_ev_note, EXPLOIT_PREFLOP_NOTE if want_exploit else None)
             return ch, None
         key = self._key(spot)
         if key is None:
@@ -386,39 +429,65 @@ class SolvedCharts:
         multi = n_opps >= 2
         tag = modes.gtopen_tag(game)
         lkey = L.key(line, hp)
+        profile = game.get("profile", "gto")
+        want_exploit = (profile == "exploit")
 
-        # Multiway preflop lines (2+ opponents): prefer our solver_v2 blueprint (plays out 3-way
-        # postflop) first, then ExactPreflopLibrary (0-ante cash/chip-EV), then GTOpen.
-        # 2-player lines not in `_key` (4-bets, 5-bets, limp-isos): prefer ExactPreflopLibrary first!
+        # Multiway preflop lines (2+ opponents): prefer our solver_v2 blueprint (plays out up to
+        # 5-way postflop) first, then ExactPreflopLibrary (0-ante cash/chip-EV), then GTOpen.
+        # In Exploit profile, prefer an Exploit solver_v2 blueprint on 2-player lines as well.
+        # In GTO 2-player lines not in `_key` (4-bets, 5-bets, limp-isos): prefer ExactPreflopLibrary
+        # when eligible, then fall through to solver_v2 (including `limp_5w` GTO charts) before GTOpen!
         title_base = f"{hp} · {txt}" if any(p == hp for p, _ in line) else f"{hp} vs {txt}"
-        if not multi:
-            lib_ch = self._lib_chart(dict(spot, eff_bb=eff), game, f"{title_base} · {eff:g}bb", multi=False)
-            if lib_ch is not None:
-                return lib_ch, None
+        v2c_exp, v2d_exp = (
+            self.v2_charts.get_for_line(
+                n, eff, spot.get("dead", 0.0), tag, lkey,
+                profile="exploit", min_step=LINE_MIN_STEP, min_prob=LINE_MIN_PROB,
+            )
+            if want_exploit
+            else (None, None)
+        )
+        if not _is_exploit_v2(v2c_exp):
+            v2c_exp, v2d_exp = None, None
+        use_v2_exp = v2d_exp is not None
 
-        v2c = self.v2_charts.get(n, eff, spot.get("dead", 0.0), tag) if multi else None
-        v2d = v2c.line(lkey) if (v2c is not None and v2c.has_lines) else None
-        use_v2 = (v2d is not None and v2d["rare"] >= LINE_MIN_STEP and v2d["prob"] >= LINE_MIN_PROB)
-
-        if use_v2:
-            src_chart, d, source = v2c, v2d, "solver_v2"
+        if use_v2_exp:
+            src_chart, d, source, use_v2 = v2c_exp, v2d_exp, "solver_v2", True
         else:
-            if multi:
-                lib_ch = self._lib_chart(dict(spot, eff_bb=eff), game, f"{title_base} · {eff:g}bb", multi=True)
+            if not multi:
+                lib_ch = self._lib_chart(dict(spot, eff_bb=eff), game, f"{title_base} · {eff:g}bb", multi=False)
                 if lib_ch is not None:
+                    if want_exploit:
+                        lib_ch["note"] = _join_notes(lib_ch.get("note"), EXPLOIT_PREFLOP_NOTE)
                     return lib_ch, None
-            gt = self.gtopen.get(n, SolverStore.grid_stack(eff), spot.get("dead", 0.0), tag)
-            if gt is None or not gt.has_lines:
-                return None, f"{txt}: no GTOpen export with multiway lines for this table size and stack depth"
-            d = gt.line(lkey)
-            if d is None:
-                return None, f"{txt}: the solver takes this line too rarely to have a chart for it"
-            if d["rare"] < LINE_MIN_STEP:
-                return None, (f"{txt}: includes a play the solver makes {d['rare'] * 100:.1f}% of the time, "
-                              "too rare for the chart after it to be reliable")
-            if d["prob"] < LINE_MIN_PROB:
-                return None, f"{txt}: the solver reaches this line too rarely for its chart to be reliable"
-            src_chart, source = gt, "gtopen"
+
+            v2c, v2d = self.v2_charts.get_for_line(
+                n, eff, spot.get("dead", 0.0), tag, lkey,
+                profile=profile, min_step=LINE_MIN_STEP, min_prob=LINE_MIN_PROB,
+            )
+            use_v2 = v2d is not None
+
+            if use_v2:
+                src_chart, d, source = v2c, v2d, "solver_v2"
+            else:
+                if multi:
+                    lib_ch = self._lib_chart(dict(spot, eff_bb=eff), game, f"{title_base} · {eff:g}bb", multi=True)
+                    if lib_ch is not None:
+                        if want_exploit:
+                            lib_ch["note"] = _join_notes(lib_ch.get("note"), EXPLOIT_PREFLOP_NOTE)
+                        return lib_ch, None
+                gt_stack = eff if eff > 100.0 else SolverStore.grid_stack(eff)
+                gt = self.gtopen.get(n, gt_stack, spot.get("dead", 0.0), tag)
+                if gt is None or not gt.has_lines:
+                    return None, f"{txt}: no GTOpen export with multiway lines for this table size and stack depth"
+                d = gt.line(lkey)
+                if d is None:
+                    return None, f"{txt}: the solver takes this line too rarely to have a chart for it"
+                if d["rare"] < LINE_MIN_STEP:
+                    return None, (f"{txt}: includes a play the solver makes {d['rare'] * 100:.1f}% of the time, "
+                                  "too rare for the chart after it to be reliable")
+                if d["prob"] < LINE_MIN_PROB:
+                    return None, f"{txt}: the solver reaches this line too rarely for its chart to be reliable"
+                src_chart, source = gt, "gtopen"
 
         top = max((p.get("bet") or 0.0 for p in spot.get("raises") or []), default=0.0)
         # an all-in in the charts is for the whole (equal) stack. A short stack's shove among bigger
@@ -428,21 +497,38 @@ class SolvedCharts:
             return None, (f"{txt}: the all-in is {top:g}bb, and the charts only have all-ins for the whole "
                           f"{d['facing']:g}bb stack")
         if use_v2:
-            notes = [V2_FOURPLUS_NOTE] if n_opps >= 3 else []
+            max_pf = _v2_max_postflop(src_chart)
+            pot_players = n_opps + 1
+            if pot_players > max_pf:
+                notes = [
+                    V2_FOURPLUS_NOTE if max_pf == 3
+                    else f"{max_pf + 1}+ way pot: solver_v2 blueprint plays out up to {max_pf}-way postflop; "
+                         f"{max_pf + 1}+ way flops are priced by showdown equity"
+                ]
+            else:
+                notes = []
         else:
+            max_pf = 2
             notes = [MULTIWAY_NOTE] if multi else []
         if d["rare"] < LINE_SURE_STEP:
             notes.append(f"Rare line: it includes a play the solver makes {d['rare'] * 100:.1f}% of the time, "
                          "so this chart is less settled than usual")
         elif d["prob"] < LINE_SURE_PROB:
             notes.append(f"Rare line (about 1 hand in {round(1 / d['prob'], -3):,.0f}): this chart is less settled than usual")
+        is_exp_chart = use_v2 and _is_exploit_v2(src_chart)
+        if want_exploit and not is_exp_chart:
+            notes.append(EXPLOIT_PREFLOP_NOTE)
         m = src_chart.meta
         antes = f", {m['dead']:g}bb antes" if m["dead"] else ""
         if use_v2:
             iters = int(m.get("iterations") or 0)
             it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
-            values = ("3-way postflop played out" if n_opps == 2
-                      else "3-way postflop played out; 4+ way showdown")
+            pot_players = n_opps + 1
+            if multi:
+                values = (f"{max_pf}-way postflop played out" if pot_players <= max_pf
+                          else f"{max_pf}-way postflop played out; {max_pf + 1}+ way showdown")
+            else:
+                values = "full postflop blueprint"
             method = (f"solver_v2 {it_tag} blueprint · {modes.describe(game)} · {n}-handed, equal {m['stack']}bb stacks{antes}"
                       f"{' · limps' if m.get('limp') else ''} · {values}")
         else:
@@ -455,6 +541,7 @@ class SolvedCharts:
         title = f"{hp} · {txt}" if any(p == hp for p, _ in line) else f"{hp} vs {txt}"
         ch = _chart_from_node(d, f"{title} · {eff:g}bb", method, ". ".join(notes) or None, source)
         ch["multiway"] = multi
+        ch["profile"] = "exploit" if is_exp_chart else "gto"
         return ch, None
 
     def node(self, n, eff, dead, game, key):
@@ -465,30 +552,65 @@ class SolvedCharts:
         Returns (node dict, source text) or (None, reason)."""
         game = modes.normalize(game)
         tag = modes.gtopen_tag(game)
+        profile = game.get("profile", "gto")
         if key.startswith("V2L:"):
-            v2c = self.v2_charts.get(n, eff, dead, tag)
-            if v2c is None or not v2c.has_lines:
-                return None, f"no solver_v2 preflop chart for a {n}-handed table at {eff:g}bb"
-            d = v2c.line("L:" + key[4:])
-            if d is None:
+            v2c, d = self.v2_charts.get_for_line(n, eff, dead, tag, "L:" + key[4:], profile=profile)
+            if v2c is None or d is None:
+                if self.v2_charts.get(n, eff, dead, tag, profile=profile) is None:
+                    return None, f"no solver_v2 preflop chart for a {n}-handed table at {eff:g}bb"
                 return None, "the solver_v2 blueprint doesn't have this line"
             m = v2c.meta
             iters = int(m.get("iterations") or 0)
             it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
-            d = dict(d, engine="solver_v2", stack=float(m["stack"]), max_postflop=3)
-            return d, f"solver_v2 {it_tag} {m['stack']}bb preflop charts"
-        gt = self.gtopen.get(n, SolverStore.grid_stack(eff), dead, tag)
+            prof_lbl = " Exploit" if _is_exploit_v2(v2c) else ""
+            d = dict(d, engine="solver_v2", profile="exploit" if _is_exploit_v2(v2c) else "gto",
+                     stack=float(m["stack"]), max_postflop=_v2_max_postflop(v2c))
+            return d, f"solver_v2 {it_tag}{prof_lbl} {m['stack']}bb preflop charts"
+        if profile == "exploit" and not game["icm_stage"]:
+            if key.startswith("L:"):
+                v2c, d_exp = self.v2_charts.get_for_line(n, eff, dead, tag, key, profile="exploit")
+            else:
+                v2c, d_exp = self.v2_charts.get_for_spot(n, eff, dead, tag, key, profile="exploit")
+            if _is_exploit_v2(v2c) and d_exp is not None:
+                m = v2c.meta
+                iters = int(m.get("iterations") or 0)
+                it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
+                d_exp = dict(d_exp, engine="solver_v2", profile="exploit",
+                             stack=float(m["stack"]), max_postflop=_v2_max_postflop(v2c))
+                return d_exp, f"solver_v2 {it_tag} Exploit {m['stack']}bb preflop charts"
+        gt_stack = eff if eff > 100.0 else SolverStore.grid_stack(eff)
+        gt = self.gtopen.get(n, gt_stack, dead, tag)
         if key.startswith("L:"):
-            # a line of play (lines.key): only GTOpen's exports have these. The node comes with
-            # how often the line happens and its least likely play, for the caller to judge
+            # a line of play (lines.key): GTOpen export first, else solver_v2 GTO (e.g. 200/300bb MTT,
+            # intermediate tables, or Cash spots without a GTOpen export).
+            d = gt.line(key) if (gt is not None and gt.has_lines) else None
+            if not game["icm_stage"]:
+                v2c_gto, d_v2l = self.v2_charts.get_for_line(n, eff, dead, tag, key, profile="gto")
+                if d_v2l is not None and not _is_exploit_v2(v2c_gto):
+                    if d is None or abs(float(v2c_gto.meta["stack"]) - eff) < abs(float(gt.meta["stack"]) - eff):
+                        m = v2c_gto.meta
+                        iters = int(m.get("iterations") or 0)
+                        it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
+                        d_v2l = dict(d_v2l, engine="solver_v2", profile="gto",
+                                     stack=float(m["stack"]), max_postflop=_v2_max_postflop(v2c_gto))
+                        return d_v2l, f"solver_v2 {it_tag} {m['stack']}bb preflop charts"
             if gt is None or not gt.has_lines:
                 return None, (f"no GTOpen export with lines of play for a {n}-handed table at "
                               f"{SolverStore.grid_stack(eff):g}bb")
-            d = gt.line(key)
             if d is None:
                 return None, "the charts don't have this line (the solver takes it too rarely, or not at all)"
             return d, f"GTOpen {gt.meta['stack']}bb preflop charts (line by line)"
         d = gt.spot(key) if gt else None
+        if not game["icm_stage"]:
+            v2c_gto, d_v2g = self.v2_charts.get_for_spot(n, eff, dead, tag, key, profile="gto")
+            if d_v2g is not None and not _is_exploit_v2(v2c_gto):
+                if d is None or abs(float(v2c_gto.meta["stack"]) - eff) < abs(float(gt.meta["stack"]) - eff):
+                    m = v2c_gto.meta
+                    iters = int(m.get("iterations") or 0)
+                    it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
+                    d_v2g = dict(d_v2g, engine="solver_v2", profile="gto",
+                                 stack=float(m["stack"]), max_postflop=_v2_max_postflop(v2c_gto))
+                    return d_v2g, f"solver_v2 {it_tag} {m['stack']}bb preflop charts"
         if d is not None:
             return d, f"GTOpen {gt.meta['stack']}bb preflop charts"
         sol, msg = self._store(game).get(n, eff, dead)
@@ -499,7 +621,7 @@ class SolvedCharts:
             return None, f"{key} isn't reachable in the {sol.meta['stack']}bb preflop tree"
         return d, f"HUD solver {sol.meta['stack']}bb preflop charts"
 
-    def _grid_chart(self, spot, game, key, gtopen_only=False):
+    def _grid_chart(self, spot, game, key, gtopen_only=False, v2_exploit_only=False):
         """Chart from a precomputed grid point: a GTOpen export of this game type when there is one,
         else the HUD solver's cache (solved in the background when missing)."""
         t, eff, n = spot.get("type"), spot.get("eff_bb"), spot.get("n_players")
@@ -510,17 +632,56 @@ class SolvedCharts:
         if key == "SB_VS_ISO":
             label = "vs BB iso-raise"
         title = f"{spot['hero_pos']} {label} · {eff:g}bb"
+        want_exploit = game.get("profile") == "exploit"
+
+        if want_exploit and not gtopen_only and not game["icm_stage"]:
+            v2c, d_exp = self.v2_charts.get_for_spot(n, eff, dead, modes.gtopen_tag(game), key, profile="exploit")
+            if _is_exploit_v2(v2c) and d_exp is not None:
+                    m = v2c.meta
+                    iters = int(m.get("iterations") or 0)
+                    it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
+                    antes = f", {m['dead']:g}bb antes" if m["dead"] else ""
+                    method = (f"solver_v2 {it_tag} blueprint · {modes.describe(game)} · {n}-handed, equal {m['stack']}bb stacks{antes}"
+                              f"{' · limps' if m.get('limp') else ''} · exploit profile")
+                    note = None
+                    if t == "VS_OPEN" and key.startswith("VS_OPEN"):
+                        p = m.get("params") or DEFAULT_PARAMS
+                        tbl = p["sb_open_size"] if v.get("pos") == "SB" and n > 2 else p["open_size"]
+                        solved = _size(tbl, m["stack"])
+                        if v.get("bet") and abs(v["bet"] - solved) / solved > 0.25:
+                            note = f"Solved for {solved:g}bb opens; this open is {v['bet']:g}bb"
+                    ch = _chart_from_node(d_exp, title, method, note, "solver_v2")
+                    ch["profile"] = "exploit"
+                    return ch, None
+            if v2_exploit_only:
+                return None, None
 
         if not gtopen_only:
             lib_ch = self._lib_chart(spot, game, title, multi=False)
             if lib_ch is not None:
+                if want_exploit:
+                    lib_ch["note"] = _join_notes(lib_ch.get("note"), EXPLOIT_PREFLOP_NOTE)
                 return lib_ch, None
 
-        gt = self.gtopen.get(n, SolverStore.grid_stack(eff), dead, modes.gtopen_tag(game))
+        gt_stack = eff if eff > 100.0 else SolverStore.grid_stack(eff)
+        gt = self.gtopen.get(n, gt_stack, dead, modes.gtopen_tag(game))
         d = gt.spot(key) if gt else None
         mode_txt = modes.describe(game)
         note = None
-        if d is not None:
+        use_v2_gto = False
+        if not gtopen_only and not game["icm_stage"]:
+            v2c_gto, d_v2g = self.v2_charts.get_for_spot(n, eff, dead, modes.gtopen_tag(game), key, profile="gto")
+            if d_v2g is not None and not _is_exploit_v2(v2c_gto):
+                if d is None or abs(float(v2c_gto.meta["stack"]) - eff) < abs(float(gt.meta["stack"]) - eff):
+                    sol, d, source, use_v2_gto = v2c_gto, d_v2g, "solver_v2", True
+        if use_v2_gto:
+            m = sol.meta
+            iters = int(m.get("iterations") or 0)
+            it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
+            antes = f", {m['dead']:g}bb antes" if m["dead"] else ""
+            method = (f"solver_v2 {it_tag} blueprint · {mode_txt} · {n}-handed, equal {m['stack']}bb stacks{antes}"
+                      f"{' · limps' if m.get('limp') else ''} · full postflop blueprint")
+        elif d is not None:
             m = gt.meta
             sol, source = gt, "gtopen"
             antes = f", {m['dead']:g}bb antes" if m["dead"] else ""
@@ -549,5 +710,10 @@ class SolvedCharts:
             solved = _size(tbl, grid)
             if v.get("bet") and abs(v["bet"] - solved) / solved > 0.25:
                 size_note = f"Solved for {solved:g}bb opens; this open is {v['bet']:g}bb"
-                note = f"{note}. {size_note}" if note else size_note
-        return _chart_from_node(d, title, method, note, source), None
+                note = _join_notes(note, size_note)
+        if want_exploit:
+            exp_note = ICM_EXPLOIT_PREFLOP_NOTE if (game["icm_stage"] and source == "gtopen") else EXPLOIT_PREFLOP_NOTE
+            note = _join_notes(note, exp_note)
+        ch = _chart_from_node(d, title, method, note, source)
+        ch["profile"] = "gto"
+        return ch, None

@@ -1,0 +1,10 @@
+{
+  "solver_v2_data_dir": "D:\\PokerData",
+  "game": {
+    "mode": "tournament",
+    "profile": "gto",
+    "icm_stage": null,
+    "rake_pct": 5.0,
+    "rake_cap": 3.0
+  }
+}

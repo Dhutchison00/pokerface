@@ -244,12 +244,12 @@ def _flop_stack(hand, seat):
     return (fl.get("stacks") or {}).get(seat, (fl.get("stacks") or {}).get(str(seat)))
 
 
-def _try_v2_line_ranges(hand, lookup, game):
-    """Build exact 3-way preflop ranges line-by-line from our 5B `solver_v2` preflop blueprint
-    (covering both 3-way SRPs and 3-way 3-bet pots without the HU overcall proxy).
+def _try_v2_line_ranges(hand, lookup, game, min_players=3):
+    """Build exact 2-5 way preflop ranges line-by-line from our `solver_v2` preflop blueprints
+    (covering multiway SRPs, 3-bet pots, and limped pots without the HU overcall proxy).
     Returns the ranges dict on full match, or None to fall back to `mw.multiway_plan`."""
     steps, lline = line_plan(hand)
-    if steps is None or len(steps) != 3:
+    if steps is None or not (min_players <= len(steps) <= 5):
         return None
     positions = hand.get("positions") or {}
     n = len(positions)
@@ -275,6 +275,8 @@ def _try_v2_line_ranges(hand, lookup, game):
         node, src = lookup(n, eff, dead, game, v2_key)
         if node is None or node.get("engine") != "solver_v2":
             return None
+        if int(node.get("max_postflop") or 3) < len(steps):
+            return None
         w, more = _line_weights(pos, step, node)
         if w is None:
             return None
@@ -290,7 +292,7 @@ def _try_v2_line_ranges(hand, lookup, game):
             "eff_preflop": eff, "notes": notes}
 
 
-def _try_preflop_lib_ranges(hand, lookup, game):
+def _try_preflop_lib_ranges(hand, lookup, game, allow_exploit=False):
     """Build exact multi-sizing 2-player Flop starting ranges directly from `ExactPreflopLibrary`
     (with Ganzfried-Sandholm pseudo-harmonic sizing interpolation + log-linear stack interpolation),
     covering 2.0/2.25/2.75/3.0 opens, 3-bets, 4-bets, 5-bets, and limp-isos in <0.2 ms.
@@ -299,6 +301,9 @@ def _try_preflop_lib_ranges(hand, lookup, game):
     lib = getattr(solved_obj, "preflop_lib", None)
     eligible_fn = getattr(solved_obj, "_lib_eligible", None)
     if lib is None or eligible_fn is None:
+        return None
+    g_check = modes.normalize(game)
+    if not allow_exploit and g_check.get("profile") == "exploit":
         return None
     if any(note.startswith("joined") for note in hand.get("notes") or []):
         return None
@@ -397,10 +402,11 @@ def _try_preflop_lib_ranges(hand, lookup, game):
 def build_ranges(hand, lookup, game, multiway=False):
     """lookup(n, eff, dead, game, key) -> (node, source) | (None, reason), e.g. SolvedCharts.node.
     multiway: the flop had three or more players (tries `solver_v2` line-by-line ranges first
-    for 3-way pots, falling back to `mw.multiway_plan`).
+    for 3-5 way pots, falling back to `mw.multiway_plan`).
     Returns {"weights": {pos: array(169)}, "line", "source", "notes"} or (None, reason)."""
+    g_norm = modes.normalize(game)
     if multiway:
-        if len(players_at(hand, "flop")) == 3:
+        if 3 <= len(players_at(hand, "flop")) <= 5:
             v2_rng = _try_v2_line_ranges(hand, lookup, game)
             if v2_rng is not None:
                 return v2_rng, None
@@ -412,11 +418,25 @@ def build_ranges(hand, lookup, game, multiway=False):
         if lib_rng is not None:
             return lib_rng, None
         plan, line, plan_notes = preflop_plan(hand)
+        # If `_preflop_plan` only has an assumed early-limp proxy (or Exploit mode has a solved
+        # limp line in `solver_v2`), prefer exact `solver_v2` line-by-line ranges when available.
+        if (
+            plan is not None
+            and any("limped" in n for n in plan_notes)
+            and getattr(getattr(lookup, "__self__", None), "v2_charts", None) is not None
+        ):
+            v2_limp = _try_v2_line_ranges(hand, lookup, game, min_players=2)
+            if v2_limp is not None:
+                return v2_limp, None
     steps = None
     if plan is None and not multiway:
-        # not one of the lines above: follow the hand's own line through a GTOpen export's lines
+        # not one of the lines above: follow the hand's own line through a chart export's lines
         steps, lline = line_plan(hand)
         if steps is None:
+            if g_norm.get("profile") == "exploit":
+                lib_fb = _try_preflop_lib_ranges(hand, lookup, game, allow_exploit=True)
+                if lib_fb is not None:
+                    return lib_fb, None
             return None, lline
         plan, line, plan_notes = {p: (v["key"], v["action"]) for p, v in steps.items()}, lline, []
     if plan is None:
@@ -443,14 +463,26 @@ def build_ranges(hand, lookup, game, multiway=False):
         node, src = lookup(n, eff, dead, game, key)
         if steps is not None:
             if node is None:
+                if not multiway and g_norm.get("profile") == "exploit":
+                    lib_fb = _try_preflop_lib_ranges(hand, lookup, game, allow_exploit=True)
+                    if lib_fb is not None:
+                        return lib_fb, None
                 return None, f"preflop line {line}: {src}"
             weights[pos], more = _line_weights(pos, steps[pos], node)
             if weights[pos] is None:
+                if not multiway and g_norm.get("profile") == "exploit":
+                    lib_fb = _try_preflop_lib_ranges(hand, lookup, game, allow_exploit=True)
+                    if lib_fb is not None:
+                        return lib_fb, None
                 return None, f"preflop line {line}: {more}"
             infos.append(more)
             sources.add(src)
             continue
         if node is None:
+            if not multiway and g_norm.get("profile") == "exploit":
+                lib_fb = _try_preflop_lib_ranges(hand, lookup, game, allow_exploit=True)
+                if lib_fb is not None:
+                    return lib_fb, None
             return None, f"no preflop chart for {key}: {src}"
         if action not in node["actions"]:
             return None, f"{key} has no {action} in the charts"
@@ -807,7 +839,8 @@ class PostflopEngine:
 
     def __init__(self, lookup, gtopen_dir=None, port=PORT, api=None,
                  v2_server=None, use_v2=None, v2_blueprint=None, v2_buckets=None,
-                 v2_turn_net=None, hu_engine=None, v2_time_ms=5000):
+                 v2_turn_net=None, hu_engine=None, v2_time_ms=5000,
+                 v2_registry=None, v2_data_dir=None, v2_max_loaded_gb=20.0):
         self.lookup = lookup
         self.gtopen_dir, self.port = gtopen_dir, port
         self._api = api                       # api(path, body) -> dict; tests pass a fake
@@ -830,6 +863,7 @@ class PostflopEngine:
         self._eq_cache = {}                   # (hand id, board, villains, ranges) -> equity
         self._warm = False
         self._thread = None
+        self._atexit_registered = False
 
         # solver_v2 hybrid backend (disabled by default when a test injects fake `api=...`)
         self._v2_server = v2_server
@@ -837,18 +871,37 @@ class PostflopEngine:
         self._v2_blueprint = v2_blueprint
         self._v2_buckets = v2_buckets
         self._v2_turn_net = v2_turn_net
+        self._v2_pinned_meta = None
+        self._v2_registry = None
+        self._v2_owns_registry = False
         self._v2_has_blueprint = bool(v2_server.blueprint_path) if v2_server is not None else False
         self._v2_has_turn_net = bool(v2_server.turn_net_path) if v2_server is not None else False
         self._v2_time_ms = int(v2_time_ms)
         if use_v2 is not None:
             self._use_v2 = bool(use_v2)
-        elif v2_server is not None:
+        elif v2_server is not None or v2_registry is not None:
             self._use_v2 = True
         elif api is not None:
             self._use_v2 = False
         else:
             from . import solver_v2 as v2
             self._use_v2 = os.path.isfile(v2.exe_path())
+
+        if self._use_v2 and v2_server is None and not v2_blueprint:
+            from . import solver_v2 as v2
+            if v2_registry is not None:
+                self._v2_registry = v2_registry
+                self._v2_owns_registry = False
+            else:
+                self._v2_registry = v2.BlueprintRegistry(
+                    data_dir=v2_data_dir,
+                    turn_net_path=v2_turn_net,
+                    max_loaded_gb=float(v2_max_loaded_gb),
+                )
+                self._v2_owns_registry = True
+                self._register_close()
+            self._v2_has_blueprint = bool(self._v2_registry.entries)
+            self._v2_has_turn_net = bool(self._v2_registry.turn_net_path)
 
         he = str(hu_engine or "auto").strip().lower()
         if he in ("valuenet", "v2", "solver_v2"):
@@ -863,24 +916,34 @@ class PostflopEngine:
                 has_tn = (
                     bool(v2_server.turn_net_path)
                     if v2_server is not None
-                    else bool(v2.find_best_turn_net(v2_turn_net))
+                    else bool(self._v2_registry.turn_net_path if self._v2_registry is not None
+                              else v2.find_best_turn_net(v2_turn_net))
                 )
                 self._hu_engine = "solver_v2" if has_tn else "gtopen"
             else:
                 self._hu_engine = "gtopen"
 
         self._v2_cv = threading.Condition()
-        self._v2_want = None                  # (v2_key, req_dict)
+        self._v2_want = None                  # (v2_key, req_dict, meta, route)
         self._v2_running = None               # v2_key currently running
         self._v2_running_meta = None          # (hand_id, street, n_actions, n_players) of active job
-        self._v2_results = {}                 # v2_key -> {"res": dict|None, "err": str|None, "secs": float}
+        self._v2_running_srv = None           # active SolverV2Server daemon for cooperative cancel
+        self._v2_results = {}                 # v2_key -> {"res": dict|None, "err": str|None, ...}
         self._v2_carry = {}                   # v2_key -> carry dict
         self._v2_street_start = {}            # (hand_id, street) -> pinned {"pot", "stacks"}
         self._v2_warm = False
+        self._v2_warm_pending = False
+        self._v2_warm_route = None
+        self._v2_warm_bp = None
         self._v2_thread = None
 
+    def _register_close(self):
+        if not self._atexit_registered:
+            self._atexit_registered = True
+            atexit.register(self.close)
+
     # ------------------------------------------------------------ HUD side
-    def warm(self):
+    def warm(self, game=None, n_players=None, stack_bb=None):
         """Start the active postflop backend(s) ahead of the first flop."""
         if self._hu_engine == "gtopen":
             with self._cv:
@@ -889,9 +952,15 @@ class PostflopEngine:
                     self._ensure_thread()
                     self._cv.notify_all()
         if self._use_v2 and self._v2_server is None:
+            route = self._route_from_game(game, n_players, stack_bb)
+            sel = self._select_v2_blueprint(route) if self._v2_registry is not None else None
+            target_bp = sel["path"] if sel is not None else "__default__"
             with self._v2_cv:
-                if not self._v2_warm:
+                if not self._v2_warm or (self._v2_registry is not None and target_bp != self._v2_warm_bp):
                     self._v2_warm = True
+                    self._v2_warm_route = route
+                    self._v2_warm_bp = target_bp
+                    self._v2_warm_pending = True
                     self._ensure_v2_thread()
                     self._v2_cv.notify_all()
 
@@ -1164,11 +1233,14 @@ class PostflopEngine:
         elif meta.get("kind") == "v2":
             n_p = meta.get("n_players")
             way_txt = f"{n_p}-way" if n_p and n_p > 2 else "heads-up"
-            cont_txt = (
-                "exact river showdown" if meta.get("street") == "river"
-                else ("blueprint continuations" if meta.get("has_blueprint")
-                      else "depth-limited search")
-            )
+            bp_name = meta.get("blueprint")
+            if meta.get("street") == "river":
+                cont_txt = "exact river showdown"
+            elif meta.get("has_blueprint"):
+                bp_prof = " · Exploit" if meta.get("blueprint_profile") == "exploit" else ""
+                cont_txt = f"blueprint ({bp_name}{bp_prof})" if bp_name else "blueprint continuations"
+            else:
+                cont_txt = "depth-limited search"
             method = f"solver_v2 · {way_txt} live search · {cont_txt}"
         elif meta:
             method = "GTOpen postflop solver · heads-up · each street solved from its start"
@@ -1179,14 +1251,83 @@ class PostflopEngine:
 
     # ------------------------------------------------------------ solver_v2 hybrid backend
     @staticmethod
-    def _v2_key(hand, street, req):
-        body = json.dumps(
-            {k: req.get(k) for k in ("board", "starting_pot_bb", "stacks_bb", "ranges",
-                                     "actions", "rake_pct", "rake_cap_bb", "menu",
-                                     "allow_oop_donk", "carry_only", "preflop_key",
-                                     "hero_player", "hero_combo")},
-            sort_keys=True,
-        )
+    def _route_from_game(game, n_players=None, stack_bb=None):
+        g = modes.normalize(game)
+        mode = "mtt" if g["mode"] == "tournament" else "cash"
+        n = int(n_players) if n_players else (8 if mode == "mtt" else 6)
+        st = float(stack_bb) if (stack_bb is not None and float(stack_bb) > 0.5) else 100.0
+        return {
+            "mode": mode,
+            "profile": g.get("profile", "gto"),
+            "num_players": max(2, n),
+            "stack_bb": st,
+            "rake_pct": (float(g["rake_pct"]) / 100.0) if mode == "cash" else 0.0,
+            "has_limp": False,
+            "multiway_players": 2,
+        }
+
+    @staticmethod
+    def _v2_route(hand, game, seats, pinned_start=None):
+        g = modes.normalize(game)
+        mode = "mtt" if g["mode"] == "tournament" else "cash"
+        profile = g.get("profile", "gto")
+        pos_map = hand.get("positions") or {}
+        num_players = len(pos_map) if pos_map else len(seats)
+        pre_st = (hand.get("start") or {}).get("preflop") or {}
+        pre_stk = pre_st.get("stacks") or {}
+        pre_vals = [float(pre_stk.get(s, pre_stk.get(str(s)))) for s in seats
+                    if pre_stk.get(s, pre_stk.get(str(s))) is not None]
+        if not pre_vals:
+            st_cur = pinned_start if pinned_start is not None else ((hand.get("start") or {}).get(hand.get("street")) or {})
+            stk_cur = st_cur.get("stacks") or {}
+            pre_vals = [float(stk_cur.get(s, stk_cur.get(str(s)))) for s in seats
+                        if stk_cur.get(s, stk_cur.get(str(s))) is not None]
+        stack_bb = min((x for x in pre_vals if x > 0.05), default=100.0)
+        rake_pct = (float(g["rake_pct"]) / 100.0) if mode == "cash" else 0.0
+        has_limp = False
+        raised_pre = False
+        for a in hand.get("actions") or []:
+            if a.get("street") != "preflop":
+                continue
+            act = a.get("action")
+            if act in ("raise", "allin"):
+                raised_pre = True
+            elif act == "call" and not raised_pre:
+                has_limp = True
+                break
+        return {
+            "mode": mode,
+            "profile": profile,
+            "num_players": max(2, int(num_players)),
+            "stack_bb": float(stack_bb),
+            "rake_pct": rake_pct,
+            "has_limp": has_limp,
+            "multiway_players": max(2, len(seats)),
+        }
+
+    def _select_v2_blueprint(self, route):
+        if self._v2_registry is not None:
+            return self._v2_registry.select(**route)
+        if self._v2_pinned_meta is not None:
+            return self._v2_pinned_meta
+        bp_path = self._v2_server.blueprint_path if self._v2_server is not None else self._v2_blueprint
+        if bp_path:
+            from . import solver_v2 as v2
+            resolved = v2._resolve_asset(bp_path) or bp_path
+            if os.path.isfile(resolved):
+                self._v2_pinned_meta = v2.read_blueprint_header(resolved)
+                return self._v2_pinned_meta
+        return None
+
+    @staticmethod
+    def _v2_key(hand, street, req, bp_id=None):
+        payload = {k: req.get(k) for k in ("board", "starting_pot_bb", "stacks_bb", "ranges",
+                                           "actions", "rake_pct", "rake_cap_bb", "menu",
+                                           "allow_oop_donk", "carry_only", "preflop_key",
+                                           "hero_player", "hero_combo")}
+        if bp_id is not None:
+            payload["blueprint"] = bp_id
+        body = json.dumps(payload, sort_keys=True)
         return (hand["id"], street, hashlib.sha1(body.encode()).hexdigest()[:16])
 
     @staticmethod
@@ -1287,7 +1428,13 @@ class PostflopEngine:
             )
             if req is None:
                 return cant_solve(why or f"cannot build {s} request", carry)
-            key = self._v2_key(hand, s, req)
+            route = self._v2_route(hand, game, seats, pinned_start=pinned)
+            bp_meta = self._select_v2_blueprint(route)
+            bp_id = (
+                bp_meta["path"] if bp_meta is not None
+                else (self._v2_server.blueprint_path if self._v2_server is not None else None)
+            )
+            key = self._v2_key(hand, s, req, bp_id=bp_id)
 
             if is_prior:
                 with self._v2_cv:
@@ -1295,7 +1442,9 @@ class PostflopEngine:
                 if cached_carry is not None:
                     carry = cached_carry
                     continue
-                state, entry = self._request_v2(key, req, meta=(hand["id"], s, len(req.get("actions") or []), len(seats)))
+                state, entry = self._request_v2(
+                    key, req, meta=(hand["id"], s, len(req.get("actions") or []), len(seats)), route=route
+                )
                 if state == "pending":
                     nxt = STREETS[STREETS.index(s) + 1]
                     return self._chart(
@@ -1333,6 +1482,7 @@ class PostflopEngine:
                 "notes": all_notes,
                 "line": ranges.get("line"),
                 "source": ranges.get("source"),
+                "profile": route["profile"],
             }
             # When actions have already occurred on this street and it is NOT Hero's turn, do not
             # enqueue a wasted solve for a villain's decision node (keep any root pre-warm intact!).
@@ -1342,7 +1492,9 @@ class PostflopEngine:
                 if nxt_seat is not None and nxt_seat != 0:
                     return self._chart(hand, {"meta": base_meta}, status="waiting",
                                        message="Waiting for another player to act", equity=eq)
-            state, entry = self._request_v2(key, req, meta=(hand["id"], s, len(cur_acts), len(seats)))
+            state, entry = self._request_v2(
+                key, req, meta=(hand["id"], s, len(cur_acts), len(seats)), route=route
+            )
             if state == "pending":
                 return self._chart(
                     hand, {"meta": base_meta}, status="solving",
@@ -1355,20 +1507,36 @@ class PostflopEngine:
                 return self._chart(hand, {"meta": base_meta}, status="error",
                                    message=entry["err"], equity=eq, ranges=ranges)
             res = entry["res"]
+            used_meta = entry.get("blueprint_meta") or bp_meta
+            has_bp = bool(entry.get("has_blueprint"))
+            has_tn = bool(entry.get("has_turn_net"))
+            bp_name = entry.get("blueprint") or (os.path.basename(used_meta["path"]) if used_meta else None)
+            bp_prof = used_meta.get("profile") if used_meta else None
+            if route["profile"] == "exploit" and bp_prof != "exploit":
+                exp_note = "Exploit profile: no exploit blueprint installed for this format yet — using GTO blueprint"
+                if exp_note not in all_notes:
+                    all_notes.append(exp_note)
             is_exact = res.get("exploit_pct") is not None
-            is_turn_valuenet = (len(seats) == 2 and street == "flop" and is_exact and self._v2_has_turn_net)
+            is_turn_valuenet = (len(seats) == 2 and street == "flop" and is_exact and has_tn)
             base_meta["kind"] = (
                 "v2_flop_valuenet" if is_turn_valuenet
                 else ("v2_exact_hu" if is_exact else "v2")
             )
-            base_meta["has_blueprint"] = self._v2_has_blueprint
+            base_meta["has_blueprint"] = has_bp
+            base_meta["blueprint"] = bp_name
+            base_meta["blueprint_profile"] = bp_prof
             prog = {
                 "engine": "solver_v2",
                 "exact_hu": is_exact and not is_turn_valuenet,
                 "turn_valuenet": is_turn_valuenet,
                 "n_players": len(seats),
                 "street": street,
-                "has_blueprint": self._v2_has_blueprint,
+                "has_blueprint": has_bp,
+                "blueprint": bp_name,
+                "blueprint_profile": bp_prof,
+                "blueprint_iters": used_meta.get("iterations") if used_meta else None,
+                "blueprint_buckets": used_meta.get("buckets") if used_meta else None,
+                "profile": route["profile"],
                 "iteration": res.get("iterations"),
                 "exploit_pct": res.get("exploit_pct"),
                 "gpu": False,
@@ -1392,7 +1560,7 @@ class PostflopEngine:
             return self._chart(hand, spot_meta, status="ready", message=None,
                                progress=prog, advice=adv, refining=False, equity=eq)
 
-    def _request_v2(self, key, req, meta=None):
+    def _request_v2(self, key, req, meta=None, route=None):
         """Return ('done', entry) if already solved, else enqueue on `_v2_worker` and return ('pending', None).
         Cooperatively cancels an obsolete in-flight solve (<30ms) unless it is a HU street-root
         pre-warm whose cached tree will immediately serve a check action."""
@@ -1403,7 +1571,7 @@ class PostflopEngine:
             if hit is not None:
                 return "done", hit
             if self._v2_want is None or self._v2_want[0] != key:
-                self._v2_want = (key, req, meta)
+                self._v2_want = (key, req, meta, route)
                 if self._v2_running is not None and self._v2_running != key:
                     rm = self._v2_running_meta
                     acts = req.get("actions") or []
@@ -1417,7 +1585,7 @@ class PostflopEngine:
                     )
                     if not keep_hu_check:
                         should_cancel = True
-                        srv = self._v2_server
+                        srv = self._v2_running_srv or self._v2_server
                 self._ensure_v2_thread()
                 self._v2_cv.notify_all()
         if should_cancel and srv is not None and hasattr(srv, "cancel"):
@@ -1429,47 +1597,92 @@ class PostflopEngine:
             self._v2_thread = threading.Thread(target=self._v2_worker, daemon=True, name="postflop-solver-v2")
             self._v2_thread.start()
 
-    def _get_v2_server(self):
-        if self._v2_server is None:
-            from . import solver_v2 as v2
-            bp, bkt = v2.find_best_blueprint(self._v2_blueprint, self._v2_buckets)
-            tn = v2.find_best_turn_net(self._v2_turn_net)
-            srv = v2.SolverV2Server(blueprint_path=bp, buckets_file=bkt, turn_net_path=tn)
-            info = srv.start()
-            self._v2_has_blueprint = bool(info.get("has_blueprint"))
-            self._v2_has_turn_net = bool(info.get("has_turn_net"))
-            self._v2_server = srv
-            self._v2_owns_server = True
-            atexit.register(self.close)
-        else:
+    def _get_v2_server(self, route=None):
+        if self._v2_server is not None:
             self._v2_has_blueprint = bool(self._v2_server.blueprint_path)
             self._v2_has_turn_net = bool(self._v2_server.turn_net_path)
-        return self._v2_server
+            if self._v2_pinned_meta is None and self._v2_server.blueprint_path and os.path.isfile(self._v2_server.blueprint_path):
+                from . import solver_v2 as v2
+                self._v2_pinned_meta = v2.read_blueprint_header(self._v2_server.blueprint_path)
+            return self._v2_server, self._v2_pinned_meta
+        if self._v2_registry is not None:
+            r = route or self._v2_warm_route or {"mode": "cash", "profile": "gto", "num_players": 6, "stack_bb": 100.0}
+            srv, meta = self._v2_registry.get_server(**r)
+            self._v2_has_blueprint = bool(srv.blueprint_path)
+            self._v2_has_turn_net = bool(srv.turn_net_path)
+            return srv, meta
+        from . import solver_v2 as v2
+        bp, bkt = v2.find_best_blueprint(self._v2_blueprint, self._v2_buckets)
+        tn = v2.find_best_turn_net(self._v2_turn_net)
+        srv = v2.SolverV2Server(blueprint_path=bp, buckets_file=bkt, turn_net_path=tn)
+        info = srv.start()
+        self._v2_has_blueprint = bool(info.get("has_blueprint"))
+        self._v2_has_turn_net = bool(info.get("has_turn_net"))
+        self._v2_pinned_meta = v2.read_blueprint_header(bp) if bp else None
+        self._v2_server = srv
+        self._v2_owns_server = True
+        self._register_close()
+        return srv, self._v2_pinned_meta
 
     def _v2_worker(self):
-        if self._v2_warm and self._v2_server is None:
-            try:
-                self._get_v2_server()
-            except Exception:
-                pass
         while True:
+            warm_route = None
             with self._v2_cv:
-                while self._v2_want is None or self._v2_want[0] in self._v2_results:
+                while (
+                    (self._v2_want is None or self._v2_want[0] in self._v2_results)
+                    and not self._v2_warm_pending
+                ):
                     self._v2_cv.wait()
-                key, req, meta = self._v2_want
-                self._v2_running = key
-                self._v2_running_meta = meta
+                if self._v2_want is not None and self._v2_want[0] not in self._v2_results:
+                    key, req, meta, route = self._v2_want
+                    self._v2_running = key
+                    self._v2_running_meta = meta
+                    self._v2_warm_pending = False
+                else:
+                    warm_route = self._v2_warm_route
+                    self._v2_warm_pending = False
+            if warm_route is not None:
+                try:
+                    self._get_v2_server(warm_route)
+                except Exception:
+                    pass
+                continue
             t0 = time.time()
+            srv = None
+            used_meta = None
             try:
-                res = self._get_v2_server().search(req)
+                srv, used_meta = self._get_v2_server(route)
+                with self._v2_cv:
+                    self._v2_running_srv = srv
+                try:
+                    res = srv.search(req)
+                finally:
+                    with self._v2_cv:
+                        self._v2_running_srv = None
                 if isinstance(res, dict) and res.get("cancelled"):
                     with self._v2_cv:
                         self._v2_running = None
                         self._v2_running_meta = None
                     continue
-                entry = {"res": res, "err": None, "secs": time.time() - t0}
+                entry = {
+                    "res": res,
+                    "err": None,
+                    "secs": time.time() - t0,
+                    "has_blueprint": bool(srv.blueprint_path),
+                    "has_turn_net": bool(srv.turn_net_path),
+                    "blueprint": os.path.basename(srv.blueprint_path) if srv.blueprint_path else None,
+                    "blueprint_meta": used_meta,
+                }
             except Exception as e:
-                entry = {"res": None, "err": f"solver_v2: {type(e).__name__}: {e}", "secs": time.time() - t0}
+                entry = {
+                    "res": None,
+                    "err": f"solver_v2: {type(e).__name__}: {e}",
+                    "secs": time.time() - t0,
+                    "has_blueprint": bool(srv.blueprint_path) if srv else False,
+                    "has_turn_net": bool(srv.turn_net_path) if srv else False,
+                    "blueprint": os.path.basename(srv.blueprint_path) if (srv and srv.blueprint_path) else None,
+                    "blueprint_meta": used_meta,
+                }
             with self._v2_cv:
                 self._v2_results = {k: v for k, v in self._v2_results.items() if k[0] == key[0]}
                 self._v2_results[key] = entry
@@ -1532,6 +1745,11 @@ class PostflopEngine:
                 self._v2_server.close()
             finally:
                 self._v2_server = None
+        if self._v2_registry is not None and self._v2_owns_registry:
+            try:
+                self._v2_registry.close()
+            finally:
+                self._v2_registry = None
 
     def _set(self, **kw):
         with self._cv:

@@ -44,11 +44,41 @@ Other commands:
 | `python -m preflop_hud --image samples\table.png` | Run the page against a screenshot of your own (testing). `samples/` is git-ignored: screenshots show players' screen names, so none are in the repository |
 | `python -m preflop_hud --check FILE` | Parse one screenshot and print the spot and chart |
 | `python -m preflop_hud --select-region` | Pick the region without the web page |
+| `python -m preflop_hud --data-dir D:\PokerData` | Point the HUD at an extracted solver data folder for this run (overrides `config.json`) |
 | `python -m preflop_hud --port 9000 --interval 1` | Change the port or capture speed |
 | `python tests\test_screenshot.py` | Regression test on the reference screenshots plus simulated spots. It needs those screenshots in `samples/` (kept locally, not in the repository) and prints `SKIPPED` without them |
 
 **Show capture** on the page displays the last frame with every OCR box labelled with what it was
 read as (stack, bet, label, name, and so on). Use it first whenever a number looks wrong.
+
+## Solver data folder (Ultra blueprints & charts)
+
+The large trained `solver_v2` blueprints (`.bp`), exported preflop charts (`_preflop.npz`), bucket
+tables (`.bkt`), and TurnValueNet (`.tvn`) are distributed separately as two zip archives (MTT and Cash)
+because they are too large for git.
+
+1. Download `solver_v2_ultra_mtt.zip` and/or `solver_v2_ultra_cash.zip` and extract them into any folder
+   on your computer (for example `D:\PokerData`). Both layouts work automatically:
+   - **Flat:** extract both archives directly into `D:\PokerData\`.
+   - **Subfolders (Windows "Extract All…" / macOS default):** extract into `D:\PokerData\solver_v2_ultra_mtt\`
+     and `D:\PokerData\solver_v2_ultra_cash\`, and point the HUD at the parent folder `D:\PokerData`.
+2. Point the HUD at that folder using **either** method:
+   - **In the HUD UI:** click **Data folder** at the top of the page, browse or paste the folder path,
+     and click **Save & reload**. The HUD saves it to `config.json` and reloads all blueprints and charts
+     immediately without a restart.
+   - **In `config.json`:** copy `config.example.json` to `config.json` (or edit the `config.json` created
+     on first launch) and set `"solver_v2_data_dir"`:
+
+     ```json
+     {
+       "solver_v2_data_dir": "D:\\PokerData"
+     }
+     ```
+
+     Forward slashes (`"D:/PokerData"`) also work on Windows. You can pass multiple folders as a JSON
+     list (`["D:/PokerMTT", "D:/PokerCash"]`), pass `--data-dir PATH` on the command line, or set the
+     `SOLVER_V2_DATA_DIR` environment variable. Leave `"solver_v2_data_dir": ""` to use repo-local
+     `data/solver_v2/`.
 
 ## What it reads
 

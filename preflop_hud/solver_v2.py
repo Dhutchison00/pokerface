@@ -43,9 +43,247 @@ from .spot import POSITION_NAMES
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CRATE_DIR = os.path.join(ROOT, "solver_v2")
-DATA_DIR = os.environ.get("SOLVER_V2_DATA_DIR") or os.path.join(ROOT, "data", "solver_v2")
+_REPO_DATA_DIR = os.path.join(ROOT, "data", "solver_v2")
+_V2_ASSET_EXTS = (".bp", ".npz", ".bkt", ".tvn")
+_SKIP_SUBDIR_TOKENS = ("tmp", "shard", "smoke", "__pycache__")
+_UNSET = object()
+
+
+def _clean_dir_entry(entry: str) -> str:
+    """Clean a user-supplied directory path (strips whitespace/quotes, expands ~ and env vars,
+    and resolves relative paths against the repository root when not present relative to CWD)."""
+    s = str(entry).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if not s:
+        return ""
+    s = os.path.expandvars(os.path.expanduser(s))
+    if not os.path.isabs(s):
+        if os.path.isdir(s):
+            s = os.path.abspath(s)
+        else:
+            s = os.path.abspath(os.path.join(ROOT, s))
+    return s
+
+
+def _normalize_dirs(
+    dirs: str | list[str] | tuple[str, ...] | None,
+    default: str | list[str] = _REPO_DATA_DIR,
+) -> list[str]:
+    """Normalize a single directory path or sequence of paths into a deduplicated priority list."""
+    raw: list[str] = []
+    if dirs is None:
+        raw = list(default) if isinstance(default, (list, tuple)) else [default]
+    elif isinstance(dirs, (list, tuple)):
+        raw = [c for d in dirs if d for c in [_clean_dir_entry(str(d))] if c]
+    else:
+        s = str(dirs).strip()
+        parts = [p for p in s.split(os.pathsep)] if os.pathsep in s else [s]
+        raw = [c for p in parts for c in [_clean_dir_entry(p)] if c]
+    if not raw:
+        raw = list(default) if isinstance(default, (list, tuple)) else [default]
+    out: list[str] = []
+    seen: set[str] = set()
+    for d in raw:
+        norm = os.path.normcase(os.path.abspath(d))
+        if norm not in seen:
+            seen.add(norm)
+            out.append(d)
+    return out
+
+
+def _dir_has_v2_assets(path: str) -> bool:
+    """Fast check for whether `path` directly contains at least one solver_v2 asset file."""
+    try:
+        with os.scandir(path) as it:
+            for ent in it:
+                if not ent.is_file():
+                    continue
+                nl = ent.name.lower()
+                if nl.endswith(".tmp.npz"):
+                    continue
+                if nl.endswith((".bp", ".tvn")) and "smoke" in nl:
+                    continue
+                if nl.endswith(_V2_ASSET_EXTS):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _expand_search_dirs(dirs: list[str] | tuple[str, ...]) -> list[str]:
+    """Expand configured root directories to also include immediate extracted zip subfolders
+    (e.g. `D:\\PokerData\\solver_v2_ultra_mtt\\` and `D:\\PokerData\\solver_v2_ultra_cash\\`)
+    or a nested `data/solver_v2` layout, while keeping each configured root highest priority."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen:
+            seen.add(norm)
+            out.append(p)
+
+    for d in dirs:
+        _add(d)
+        if not os.path.isdir(d):
+            continue
+        try:
+            children = sorted(
+                (ent for ent in os.scandir(d) if ent.is_dir(follow_symlinks=False)),
+                key=lambda e: e.name.lower(),
+            )
+        except OSError:
+            continue
+        for ent in children:
+            nl = ent.name.lower()
+            if nl.startswith(".") or any(tok in nl for tok in _SKIP_SUBDIR_TOKENS):
+                continue
+            if _dir_has_v2_assets(ent.path):
+                _add(ent.path)
+            if nl == "data":
+                nested = os.path.join(ent.path, "solver_v2")
+                if os.path.isdir(nested) and _dir_has_v2_assets(nested):
+                    _add(nested)
+    return out
+
+
+def _config_data_dirs(config_path: str | None = None) -> list[str]:
+    """Resolve default `solver_v2` data directories in priority order:
+      1. `SOLVER_V2_DATA_DIR` / `HUD_DATA_DIR` environment variable (if set),
+      2. `"solver_v2_data_dir"` (or `"data_dir"`) from `config.json` (if present),
+      3. Repo-local `data/solver_v2` fallback.
+    Ensures CLI, eval scripts, and direct `BlueprintRegistry()`/`find_best_turn_net()` calls
+    automatically use the configured external Ultra library (e.g. `A:\\Poker\\data\\solver_v2`)."""
+    dirs: list[str] = []
+    env_d = os.environ.get("SOLVER_V2_DATA_DIR") or os.environ.get("HUD_DATA_DIR")
+    if env_d:
+        dirs.extend(p.strip() for p in env_d.split(os.pathsep) if p.strip())
+    else:
+        cfg_file = config_path or os.path.join(ROOT, "config.json")
+        try:
+            with open(cfg_file, encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg_d = cfg.get("solver_v2_data_dir") if "solver_v2_data_dir" in cfg else cfg.get("data_dir")
+            if isinstance(cfg_d, (list, tuple)):
+                dirs.extend(str(x).strip() for x in cfg_d if str(x).strip())
+            elif isinstance(cfg_d, str) and cfg_d.strip():
+                dirs.append(cfg_d.strip())
+        except (OSError, ValueError):
+            pass
+    dirs.append(_REPO_DATA_DIR)
+    return _normalize_dirs(dirs, default=_REPO_DATA_DIR)
+
+
+DATA_DIRS = _config_data_dirs()
+DATA_DIR = DATA_DIRS[0]
 DEFAULT_BUCKETS = os.path.join(DATA_DIR, "buckets_200_deep.bkt")
 MIN_CHART_ITERS = 200_000_000   # skip under-trained test exports (e.g. 20M lean) for live preflop charts
+
+
+def set_data_dirs(dirs: str | list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Update the active module-level `solver_v2` data directories at runtime (e.g. after saving config.json)."""
+    global DATA_DIRS, DATA_DIR, DEFAULT_BUCKETS
+    resolved = _config_data_dirs() if dirs is None else _normalize_dirs(dirs, default=_REPO_DATA_DIR)
+    DATA_DIRS = resolved
+    DATA_DIR = DATA_DIRS[0]
+    DEFAULT_BUCKETS = os.path.join(DATA_DIR, "buckets_200_deep.bkt")
+    return list(DATA_DIRS)
+
+
+def _active_data_dirs() -> list[str]:
+    """Return active search directories, preserving unit-test monkeypatching of `DATA_DIR`."""
+    if os.path.normcase(os.path.abspath(DATA_DIR)) != os.path.normcase(os.path.abspath(DATA_DIRS[0])):
+        return _normalize_dirs(DATA_DIR)
+    return list(DATA_DIRS)
+
+
+def inspect_data_dir(
+    configured: str | list[str] | tuple[str, ...] | None = None,
+    search_dirs: list[str] | tuple[str, ...] | None = None,
+    bp_entries: list[dict[str, Any]] | None = None,
+    turn_net_path: str | None | object = _UNSET,
+) -> dict[str, Any]:
+    """Summarize the solver_v2 assets found in the configured data folder (and extracted subfolders)."""
+    cfg_raw: list[str] = []
+    if isinstance(configured, (list, tuple)):
+        cfg_raw = [c for x in configured if x for c in [_clean_dir_entry(str(x))] if c]
+    elif isinstance(configured, str) and configured.strip():
+        parts = [p for p in configured.split(os.pathsep)] if os.pathsep in configured else [configured]
+        cfg_raw = [c for p in parts for c in [_clean_dir_entry(p)] if c]
+
+    missing_dirs = [d for d in cfg_raw if not os.path.isdir(d)]
+    base_dirs = _normalize_dirs(search_dirs) if search_dirs is not None else _normalize_dirs([*cfg_raw, _REPO_DATA_DIR])
+    eff_dirs = _expand_search_dirs(base_dirs)
+    existing_dirs = [d for d in eff_dirs if os.path.isdir(d)]
+
+    bp_names: set[str] = set()
+    cfg_bp_names: set[str] = set()
+    npz_names: set[str] = set()
+    bkt_names: set[str] = set()
+    zip_names: list[str] = []
+    seen_zips: set[str] = set()
+
+    for d in cfg_raw:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in sorted(os.listdir(d)):
+                fl = fn.lower()
+                if fl.endswith(".zip") and fl not in seen_zips and os.path.isfile(os.path.join(d, fn)):
+                    seen_zips.add(fl)
+                    zip_names.append(fn)
+        except OSError:
+            pass
+
+    for d in _expand_search_dirs(cfg_raw):
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                fl = fn.lower()
+                if fl.endswith(".bp") and "smoke" not in fl:
+                    cfg_bp_names.add(fl)
+        except OSError:
+            pass
+
+    for d in existing_dirs:
+        try:
+            for fn in os.listdir(d):
+                fl = fn.lower()
+                if fl.endswith(".bp") and "smoke" not in fl:
+                    bp_names.add(fl)
+                elif fl.endswith(".npz") and not fl.endswith(".tmp.npz"):
+                    npz_names.add(fl)
+                elif fl.endswith(".bkt"):
+                    bkt_names.add(fl)
+        except OSError:
+            pass
+
+    tvn = find_best_turn_net(search_dirs=base_dirs) if turn_net_path is _UNSET else turn_net_path
+    bp_count = len(bp_entries) if bp_entries is not None else len(bp_names)
+    mtt_count = sum(1 for e in bp_entries if e["mode"] == "mtt") if bp_entries is not None else None
+    cash_count = sum(1 for e in bp_entries if e["mode"] == "cash") if bp_entries is not None else None
+    gto_count = sum(1 for e in bp_entries if e["profile"] == "gto") if bp_entries is not None else None
+    exploit_count = sum(1 for e in bp_entries if e["profile"] == "exploit") if bp_entries is not None else None
+
+    return {
+        "configured": configured if isinstance(configured, (str, list)) else "",
+        "configured_exists": (not cfg_raw) or (len(missing_dirs) < len(cfg_raw)),
+        "missing_dirs": missing_dirs,
+        "resolved_dirs": existing_dirs,
+        "blueprints": bp_count,
+        "configured_blueprints": len(cfg_bp_names) if cfg_raw else bp_count,
+        "mtt_blueprints": mtt_count,
+        "cash_blueprints": cash_count,
+        "gto_blueprints": gto_count,
+        "exploit_blueprints": exploit_count,
+        "preflop_charts": len(npz_names),
+        "buckets": len(bkt_names),
+        "turn_net": os.path.basename(tvn) if tvn else None,
+        "has_turn_net": bool(tvn),
+        "zip_files": zip_names,
+    }
 
 
 def _bkt_count_from_name(fn: str) -> int:
@@ -54,43 +292,85 @@ def _bkt_count_from_name(fn: str) -> int:
     return int(m.group(1)) if m else 100
 
 
+def remap_chart_key(key: str, table_n: int, chart_n: int) -> str:
+    """Remap a preflop spot/line key from `table_n` players to a larger `chart_n`-player chart.
+    For `n in 3..6` mapped to `6` or `8`, all positions (`BTN..LJ`) are exact suffixes; only
+    7-handed (`UTG, LJ..BB`) remaps its first seat `UTG` -> `UTG1` in an 8-handed chart."""
+    if table_n == 7 and chart_n == 8 and "UTG" in key:
+        import re
+        return re.sub(r"\bUTG\b", "UTG1", key)
+    return key
+
+
 class SolverV2ChartStore:
     """Finds high-iteration exported `solver_v2` `.npz` preflop charts (with multiway lines).
 
     Matches `(n, eff, dead, tag)` against trained blueprints meeting `min_iters` (default 200M
     deals), accepting a blueprint of stack `S` when `eff >= 0.5 * S` (so our 100bb blueprints
     serve deep `>= 50bb` 6/8-max pots while leaving shorter stacks on ExactPreflopLibrary/GTOpen).
+    Accepts one directory or a priority list of directories (earlier directories win on duplicate names).
     """
 
     def __init__(
         self,
-        directory: str = DATA_DIR,
+        directory: str | list[str] | tuple[str, ...] | None = None,
         dead_tolerance: float = 0.5,
         min_iters: int = MIN_CHART_ITERS,
     ):
-        self.dir = directory
+        self.dirs = _normalize_dirs(directory) if directory is not None else _active_data_dirs()
+        self.dir = self.dirs[0]
         self.tol = dead_tolerance
         self.min_iters = int(min_iters)
-        self._index: list[tuple[int, float, float, int, int, str, str]] | None = None
-        self._mtime: float | None = None
+        self._index: list[tuple[int, float, float, int, int, str, str, bool, str]] | None = None
+        self._dir_sig: Any = None
         self._cache: dict[str, Any] = {}
 
+    def set_dirs(self, directory: str | list[str] | tuple[str, ...] | None) -> None:
+        """Switch chart search directories at runtime and invalidate cached charts."""
+        self.dirs = _normalize_dirs(directory) if directory is not None else _active_data_dirs()
+        self.dir = self.dirs[0]
+        self._index = None
+        self._dir_sig = None
+        self._cache = {}
+
+    def _compute_dir_sig(self) -> Any:
+        parts: list[Any] = []
+        for root_d in self.dirs:
+            try:
+                parts.append(("root", root_d, os.stat(root_d).st_mtime_ns))
+            except OSError:
+                parts.append(("root", root_d, None))
+        for d in _expand_search_dirs(self.dirs):
+            try:
+                st = os.stat(d)
+                npzs = tuple(sorted(
+                    fn for fn in os.listdir(d)
+                    if fn.endswith(".npz") and not fn.endswith(".tmp.npz")
+                ))
+                parts.append((d, st.st_mtime_ns, npzs))
+            except OSError:
+                parts.append((d, None, ()))
+        return tuple(parts)
+
     def _refresh(self) -> None:
-        try:
-            mtime = os.stat(self.dir).st_mtime
-        except OSError:
-            mtime = None
-        if self._index is None or mtime != self._mtime:
-            self._index, self._mtime = self._scan(), mtime
+        sig = self._compute_dir_sig()
+        if self._index is None or sig != self._dir_sig:
+            self._index, self._dir_sig = self._scan(), sig
             self._cache = {}
 
-    def _scan(self) -> list[tuple[int, float, float, int, int, str, str, str]]:
+    def _scan(self) -> list[tuple[int, float, float, int, int, str, str, bool, str]]:
         index = []
-        if os.path.isdir(self.dir):
-            for fn in sorted(os.listdir(self.dir)):
+        seen_names: set[str] = set()
+        for d in _expand_search_dirs(self.dirs):
+            if not os.path.isdir(d):
+                continue
+            for fn in sorted(os.listdir(d)):
                 if not fn.endswith(".npz") or fn.endswith(".tmp.npz"):
                     continue
-                path = os.path.join(self.dir, fn)
+                key_name = fn.lower()
+                if key_name in seen_names:
+                    continue
+                path = os.path.join(d, fn)
                 try:
                     with np.load(path) as z:
                         m = json.loads(bytes(z["meta"]).decode())
@@ -100,10 +380,12 @@ class SolverV2ChartStore:
                         and int(m.get("iterations") or 0) >= self.min_iters
                         and "lines__index" in z.files
                     ):
+                        fn_l = fn.lower()
                         prof = str(m.get("profile") or "").lower()
                         if not prof:
-                            fn_l = fn.lower()
                             prof = "exploit" if ("exploit" in fn_l or "soft_pool" in fn_l or "limp_station" in fn_l) else "gto"
+                        limp_all = ("_limp" in fn_l) or ("limp" in str(m.get("preset") or "").lower())
+                        seen_names.add(key_name)
                         index.append((
                             int(m["n"]),
                             float(m["stack"]),
@@ -112,20 +394,36 @@ class SolverV2ChartStore:
                             _bkt_count_from_name(fn),
                             str(m.get("tag") or ""),
                             prof,
+                            limp_all,
                             path,
                         ))
                 except Exception:
                     continue
         return index
 
-    def get(self, n: int, eff: float, dead: float, tag: str = "", profile: str = "gto") -> Any:
-        from .gtopen import GtopenChart
+    def _candidates(
+        self,
+        n: int,
+        eff: float,
+        dead: float,
+        tag: str = "",
+        profile: str = "gto",
+        prefer_limp: bool = False,
+    ) -> list[tuple[int, str]]:
+        """Rank all matching charts, allowing larger-table subtrees (`fn > n` for `n >= 3`) when
+        no exact table-size chart exists (e.g. 5/6/7p MTT -> 8-max MTT, 3/4/5p Cash -> 6-max Cash)."""
         self._refresh()
         assert self._index is not None
         want_prof = (profile or "gto").lower()
-        best = None
-        for (fn, fs, fd, iters, bkts, ft, fprof, path) in self._index:
-            if fn != n or abs(fd - dead) > self.tol:
+        ranked: list[tuple[Any, int, str]] = []
+        for (fn, fs, fd, iters, bkts, ft, fprof, limp_all, path) in self._index:
+            if n == 2:
+                if fn != 2:
+                    continue
+            else:
+                if fn < n:
+                    continue
+            if abs(fd - dead) > self.tol:
                 continue
             tag_exact = (ft == tag)
             if not tag_exact:
@@ -138,16 +436,85 @@ class SolverV2ChartStore:
             if want_prof == "gto" and prof_mismatch:
                 # Never leak an exploit chart into a pure GTO query!
                 continue
+            table_gap = fn - n
             rel_stack = abs(eff - fs) / max(fs, 1.0)
-            rank = (prof_mismatch, not tag_exact, rel_stack, abs(fd - dead), -bkts, -iters)
-            if best is None or rank < best[0]:
-                best = (rank, path)
-        if best is None:
-            return None
-        path = best[1]
+            limp_miss = (not limp_all) if prefer_limp else False
+            rank = (prof_mismatch, not tag_exact, table_gap, rel_stack, abs(fd - dead), limp_miss, -bkts, -iters)
+            ranked.append((rank, fn, path))
+        ranked.sort(key=lambda item: item[0])
+        return [(fn, path) for _, fn, path in ranked]
+
+    def _load(self, path: str) -> Any:
+        from .gtopen import GtopenChart
         if path not in self._cache:
             self._cache[path] = GtopenChart(path)
         return self._cache[path]
+
+    def get(
+        self,
+        n: int,
+        eff: float,
+        dead: float,
+        tag: str = "",
+        profile: str = "gto",
+        prefer_limp: bool = False,
+    ) -> Any:
+        cands = self._candidates(n, eff, dead, tag, profile=profile, prefer_limp=prefer_limp)
+        if not cands:
+            return None
+        return self._load(cands[0][1])
+
+    def get_for_line(
+        self,
+        n: int,
+        eff: float,
+        dead: float,
+        tag: str,
+        key: str,
+        profile: str = "gto",
+        min_step: float = 0.0,
+        min_prob: float = 0.0,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """Find the best matching chart that actually contains preflop line `key` (remapping
+        7-handed `UTG` -> `UTG1` on 8-max charts and checking `limp_5w` charts for early limps)."""
+        # Early-position limp (anything other than SB complete / HU BTN limp) benefits from `limp_5w`.
+        prefer_limp = (
+            ".c" in key
+            and not key.startswith("L:SB.c>")
+            and not key.startswith("L:SB.c/")
+            and not (n == 2 and key.startswith("L:BTN.c"))
+        )
+        cands = self._candidates(n, eff, dead, tag, profile=profile, prefer_limp=prefer_limp)
+        for fn, path in cands:
+            ch = self._load(path)
+            if not ch.has_lines:
+                continue
+            mkey = remap_chart_key(key, n, fn)
+            d = ch.line(mkey)
+            if d is None:
+                continue
+            if d.get("rare", 1.0) >= min_step and d.get("prob", 1.0) >= min_prob:
+                return ch, d
+        return None, None
+
+    def get_for_spot(
+        self,
+        n: int,
+        eff: float,
+        dead: float,
+        tag: str,
+        key: str,
+        profile: str = "gto",
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """Find the best matching chart that contains HU/grid `key` (remapping 7p `UTG` -> `UTG1`)."""
+        cands = self._candidates(n, eff, dead, tag, profile=profile, prefer_limp=False)
+        for fn, path in cands:
+            ch = self._load(path)
+            mkey = remap_chart_key(key, n, fn)
+            d = ch.spot(mkey)
+            if d is not None:
+                return ch, d
+        return None, None
 
 
 def _cargo_env() -> dict[str, str]:
@@ -188,16 +555,24 @@ def find_exe(auto_build: bool = False) -> str:
     )
 
 
-def _resolve_asset(path: str | None) -> str | None:
+def _resolve_asset(
+    path: str | None,
+    search_dirs: str | list[str] | tuple[str, ...] | None = None,
+) -> str | None:
     if not path:
         return None
-    for cand in (path, os.path.join(ROOT, path), os.path.join(DATA_DIR, path)):
+    base = _normalize_dirs(search_dirs) if search_dirs is not None else _active_data_dirs()
+    dirs = _expand_search_dirs(base)
+    for cand in (path, os.path.join(ROOT, path), *(os.path.join(d, path) for d in dirs)):
         if os.path.isfile(cand):
             return os.path.abspath(cand)
     return None
 
 
-def _infer_buckets_for_bp(bp_path: str) -> str | None:
+def _infer_buckets_for_bp(
+    bp_path: str,
+    search_dirs: str | list[str] | tuple[str, ...] | None = None,
+) -> str | None:
     import re
     name = os.path.basename(bp_path).lower()
     m = re.search(r"(\d+)bkt", name)
@@ -222,24 +597,31 @@ def _infer_buckets_for_bp(bp_path: str) -> str | None:
         "buckets_200.bkt",
         "buckets_100.bkt",
     ])
-    for fn in cands:
-        p = os.path.join(DATA_DIR, fn)
-        if os.path.isfile(p):
-            return p
+    bp_dir = os.path.dirname(os.path.abspath(bp_path))
+    extra = _normalize_dirs(search_dirs) if search_dirs is not None else _active_data_dirs()
+    all_dirs = _expand_search_dirs(_normalize_dirs([bp_dir, *extra]))
+    for d in all_dirs:
+        for fn in cands:
+            p = os.path.join(d, fn)
+            if os.path.isfile(p):
+                return p
     return None
 
 
 def find_best_blueprint(
     bp_path: str | None = None,
     buckets_file: str | None = None,
+    search_dirs: str | list[str] | tuple[str, ...] | None = None,
 ) -> tuple[str | None, str | None]:
     """Auto-discover the strongest trained `solver_v2` blueprint and matching buckets file.
     Explicit `bp_path` / `buckets_file` overrides are resolved first if present."""
-    bkt_override = _resolve_asset(buckets_file)
-    bp_override = _resolve_asset(bp_path)
+    base_dirs = _normalize_dirs(search_dirs) if search_dirs is not None else _active_data_dirs()
+    bkt_override = _resolve_asset(buckets_file, search_dirs=base_dirs)
+    bp_override = _resolve_asset(bp_path, search_dirs=base_dirs)
     if bp_override:
-        return bp_override, bkt_override or _infer_buckets_for_bp(bp_override)
+        return bp_override, bkt_override or _infer_buckets_for_bp(bp_override, search_dirs=base_dirs)
 
+    dirs = _expand_search_dirs(base_dirs)
     preferred = (
         ("bp_n6_s100_cash_5w_server_1600bkt.bp", "buckets_1600_v2.bkt"),
         ("bp_n6_s100_cash_5w_server_1200bkt.bp", "buckets_1200_v2.bkt"),
@@ -255,24 +637,30 @@ def find_best_blueprint(
         ("bp_n8_s40_lean.bp", "buckets_200.bkt"),
     )
     for bp_name, bkt_name in preferred:
-        bp = os.path.join(DATA_DIR, bp_name)
-        if os.path.isfile(bp):
-            bkt = bkt_override or _resolve_asset(bkt_name) or _infer_buckets_for_bp(bp)
-            return bp, bkt
+        for d in dirs:
+            bp = os.path.join(d, bp_name)
+            if os.path.isfile(bp):
+                bkt = bkt_override or _resolve_asset(bkt_name, search_dirs=base_dirs) or _infer_buckets_for_bp(bp, search_dirs=base_dirs)
+                return bp, bkt
 
-    if os.path.isdir(DATA_DIR):
-        bps = [
-            os.path.join(DATA_DIR, fn)
-            for fn in os.listdir(DATA_DIR)
-            if fn.endswith(".bp") and os.path.isfile(os.path.join(DATA_DIR, fn))
-        ]
-        if bps:
-            bp = max(bps, key=os.path.getsize)
-            return bp, bkt_override or _infer_buckets_for_bp(bp)
+    bps: list[str] = []
+    for d in dirs:
+        if os.path.isdir(d):
+            bps.extend(
+                os.path.join(d, fn)
+                for fn in os.listdir(d)
+                if fn.endswith(".bp") and "smoke" not in fn.lower() and os.path.isfile(os.path.join(d, fn))
+            )
+    if bps:
+        bp = max(bps, key=os.path.getsize)
+        return bp, bkt_override or _infer_buckets_for_bp(bp, search_dirs=base_dirs)
     return None, bkt_override
 
 
-def read_blueprint_header(bp_path: str) -> dict[str, Any] | None:
+def read_blueprint_header(
+    bp_path: str,
+    search_dirs: str | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any] | None:
     """Read compact JSON config & metadata directly from a `SV2BPR01` `.bp` header (<0.1 ms)."""
     try:
         size_bytes = os.path.getsize(bp_path)
@@ -307,7 +695,7 @@ def read_blueprint_header(bp_path: str) -> dict[str, Any] | None:
         subprofile = "gto"
     return {
         "path": os.path.abspath(bp_path),
-        "buckets_file": _infer_buckets_for_bp(bp_path),
+        "buckets_file": _infer_buckets_for_bp(bp_path, search_dirs=search_dirs),
         "mode": mode,
         "profile": profile,
         "subprofile": subprofile,
@@ -334,37 +722,94 @@ class BlueprintRegistry:
 
     def __init__(
         self,
-        data_dir: str = DATA_DIR,
+        data_dir: str | list[str] | tuple[str, ...] | None = None,
         turn_net_path: str | None = None,
         max_loaded_gb: float = 20.0,
     ):
-        self.data_dir = data_dir
-        self.turn_net_path = find_best_turn_net(turn_net_path)
+        self.data_dirs = _normalize_dirs(data_dir) if data_dir is not None else _active_data_dirs()
+        self.data_dir = self.data_dirs[0]
+        self._turn_net_override = turn_net_path
+        self.turn_net_path = find_best_turn_net(turn_net_path, search_dirs=self.data_dirs)
         self.max_loaded_gb = float(max_loaded_gb)
         self._entries: list[dict[str, Any]] = []
+        self._dir_sig: Any = None
         self._daemons: OrderedDict[str, tuple[SolverV2Server, float]] = OrderedDict()
+        self._entries_lock = threading.Lock()
         self._lock = threading.Lock()
         self.scan()
 
+    def set_dirs(
+        self,
+        data_dir: str | list[str] | tuple[str, ...] | None,
+        turn_net_path: str | None | object = _UNSET,
+    ) -> list[dict[str, Any]]:
+        """Update search directories at runtime, close stale daemons, and rescan."""
+        self.close()
+        self.data_dirs = _normalize_dirs(data_dir) if data_dir is not None else _active_data_dirs()
+        self.data_dir = self.data_dirs[0]
+        if turn_net_path is not _UNSET:
+            self._turn_net_override = turn_net_path  # type: ignore[assignment]
+        with self._entries_lock:
+            self._dir_sig = None
+        return self.scan()
+
+    def _compute_dir_sig(self) -> Any:
+        parts: list[Any] = []
+        for root_d in self.data_dirs:
+            try:
+                parts.append(("root", root_d, os.stat(root_d).st_mtime_ns))
+            except OSError:
+                parts.append(("root", root_d, None))
+        for d in _expand_search_dirs(self.data_dirs):
+            try:
+                st = os.stat(d)
+                files = tuple(sorted(
+                    fn for fn in os.listdir(d)
+                    if (fn.endswith(".bp") or fn.endswith(".tvn")) and "smoke" not in fn.lower()
+                ))
+                parts.append((d, st.st_mtime_ns, files))
+            except OSError:
+                parts.append((d, None, ()))
+        return tuple(parts)
+
+    def _refresh(self) -> None:
+        sig = self._compute_dir_sig()
+        with self._entries_lock:
+            if sig == self._dir_sig:
+                return
+        self.scan()
+
     def scan(self) -> list[dict[str, Any]]:
+        sig = self._compute_dir_sig()
         entries: list[dict[str, Any]] = []
-        if os.path.isdir(self.data_dir):
-            for fn in sorted(os.listdir(self.data_dir)):
+        seen_names: set[str] = set()
+        for d in _expand_search_dirs(self.data_dirs):
+            if not os.path.isdir(d):
+                continue
+            for fn in sorted(os.listdir(d)):
                 if not fn.endswith(".bp") or "smoke" in fn.lower():
                     continue
-                full = os.path.join(self.data_dir, fn)
+                key_name = fn.lower()
+                if key_name in seen_names:
+                    continue
+                full = os.path.join(d, fn)
                 if not os.path.isfile(full):
                     continue
-                meta = read_blueprint_header(full)
+                meta = read_blueprint_header(full, search_dirs=self.data_dirs)
                 if meta is not None:
+                    seen_names.add(key_name)
                     entries.append(meta)
-        with self._lock:
+        tvn = find_best_turn_net(self._turn_net_override, search_dirs=self.data_dirs)
+        with self._entries_lock:
             self._entries = entries
+            self._dir_sig = sig
+            self.turn_net_path = tvn
         return entries
 
     @property
     def entries(self) -> list[dict[str, Any]]:
-        with self._lock:
+        self._refresh()
+        with self._entries_lock:
             return list(self._entries)
 
     def select(
@@ -378,6 +823,7 @@ class BlueprintRegistry:
         multiway_players: int = 2,
     ) -> dict[str, Any] | None:
         """Select the strongest available `.bp` matching `(mode, profile, seats, stack, rake, limp, mw)`."""
+        self._refresh()
         want_mode = "mtt" if str(mode).lower() in ("mtt", "tournament", "tourney") else "cash"
         p_low = str(profile).lower()
         if p_low in ("station", "limp_station", "fish"):
@@ -388,7 +834,7 @@ class BlueprintRegistry:
             want_prof, want_sub = "gto", "gto"
         want_r0 = (rake_pct is not None and float(rake_pct) <= 1e-6) or want_mode == "mtt"
 
-        with self._lock:
+        with self._entries_lock:
             cands = list(self._entries)
         if not cands:
             return None
@@ -443,6 +889,52 @@ class BlueprintRegistry:
             if gto_only:
                 best = min(gto_only, key=_score)
         return best
+
+    def status(
+        self,
+        mode: str = "cash",
+        profile: str = "gto",
+        num_players: int = 6,
+        stack_bb: float = 100.0,
+        rake_pct: float | None = None,
+        has_limp: bool = False,
+        multiway_players: int = 2,
+    ) -> dict[str, Any]:
+        """Compact non-blocking summary of available blueprints and the active selection."""
+        all_entries = self.entries
+        sel = self.select(
+            mode=mode,
+            profile=profile,
+            num_players=num_players,
+            stack_bb=stack_bb,
+            rake_pct=rake_pct,
+            has_limp=has_limp,
+            multiway_players=multiway_players,
+        )
+        want_prof = "exploit" if str(profile).lower() in ("exploit", "soft_pool", "soft", "station", "limp_station", "fish") else "gto"
+        return {
+            "count": len(all_entries),
+            "dirs": [d for d in _expand_search_dirs(self.data_dirs) if os.path.isdir(d)],
+            "files": [os.path.basename(e["path"]) for e in all_entries],
+            "gto_count": sum(1 for e in all_entries if e["profile"] == "gto"),
+            "exploit_count": sum(1 for e in all_entries if e["profile"] == "exploit"),
+            "mtt_count": sum(1 for e in all_entries if e["mode"] == "mtt"),
+            "cash_count": sum(1 for e in all_entries if e["mode"] == "cash"),
+            "has_exploit": any(e["profile"] == "exploit" for e in all_entries),
+            "has_mtt": any(e["mode"] == "mtt" for e in all_entries),
+            "has_cash": any(e["mode"] == "cash" for e in all_entries),
+            "turn_net": os.path.basename(self.turn_net_path) if self.turn_net_path else None,
+            "has_turn_net": bool(self.turn_net_path),
+            "selected": os.path.basename(sel["path"]) if sel else None,
+            "selected_dir": os.path.dirname(sel["path"]) if sel else None,
+            "selected_mode": sel["mode"] if sel else None,
+            "selected_profile": sel["profile"] if sel else None,
+            "selected_players": sel["num_players"] if sel else None,
+            "selected_stack": sel["stack_bb"] if sel else None,
+            "selected_buckets": sel["buckets"] if sel else None,
+            "selected_iterations": sel["iterations"] if sel else None,
+            "profile_matched": bool(sel and sel["profile"] == want_prof),
+        }
 
     def get_server(
         self,
@@ -510,12 +1002,18 @@ class BlueprintRegistry:
         self.close()
 
 
-def find_best_turn_net(turn_net_path: str | None = None) -> str | None:
+def find_best_turn_net(
+    turn_net_path: str | None = None,
+    search_dirs: str | list[str] | tuple[str, ...] | None = None,
+) -> str | None:
     """Auto-discover the strongest trained `TurnValueNet` (`.tvn`, `SV2TVN02`) file.
     Skips temporary smoke-test files (`*smoke*`) during automatic discovery."""
-    override = _resolve_asset(turn_net_path)
-    if override:
-        return override
+    base_dirs = _normalize_dirs(search_dirs) if search_dirs is not None else _active_data_dirs()
+    dirs = _expand_search_dirs(base_dirs)
+    if turn_net_path:
+        for cand in (turn_net_path, os.path.join(ROOT, turn_net_path), *(os.path.join(d, turn_net_path) for d in dirs)):
+            if os.path.isfile(cand):
+                return os.path.abspath(cand)
 
     preferred = (
         "turn_valuenet_server_ultra.tvn",
@@ -525,20 +1023,23 @@ def find_best_turn_net(turn_net_path: str | None = None) -> str | None:
         "turn_valuenet_v1.tvn",
     )
     for fn in preferred:
-        p = os.path.join(DATA_DIR, fn)
-        if os.path.isfile(p):
-            return p
+        for d in dirs:
+            p = os.path.join(d, fn)
+            if os.path.isfile(p):
+                return p
 
-    if os.path.isdir(DATA_DIR):
-        tvns = [
-            os.path.join(DATA_DIR, fn)
-            for fn in os.listdir(DATA_DIR)
-            if fn.endswith(".tvn")
-            and "smoke" not in fn.lower()
-            and os.path.isfile(os.path.join(DATA_DIR, fn))
-        ]
-        if tvns:
-            return max(tvns, key=os.path.getsize)
+    tvns: list[str] = []
+    for d in dirs:
+        if os.path.isdir(d):
+            tvns.extend(
+                os.path.join(d, fn)
+                for fn in os.listdir(d)
+                if fn.endswith(".tvn")
+                and "smoke" not in fn.lower()
+                and os.path.isfile(os.path.join(d, fn))
+            )
+    if tvns:
+        return max(tvns, key=os.path.getsize)
     return None
 
 
@@ -830,6 +1331,7 @@ def export_preflop_npz(
         "stack": stack,
         "dead": dead,
         "limp": limp,
+        "max_postflop": int(cfg.get("max_postflop_players") or 3),
         "tag": tag,
         "iterations": int(raw.get("iterations", 0)),
         "gap_total": 0.0,

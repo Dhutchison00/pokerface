@@ -328,6 +328,7 @@ print("board OK:", " ".join(c["rank"] + c["suit"] for c in board))
 
 # a board out means postflop: no preflop chart, no solver work, no pot read as preflop dead money
 st_turn = read_table(cv2.imread(os.path.join(ROOT, "samples", "hero_43s_river.webp")))
+assert st_turn.seats[5].has_cards and not st_turn.seats[5].folded   # face-up AK at showdown stays active
 sp_turn = derive_spot(st_turn)
 assert sp_turn["type"] == "POSTFLOP" and sp_turn["street"] == "turn" and sp_turn["dead"] == 0.0, sp_turn
 ch_turn = eng.solve(sp_turn)
@@ -383,10 +384,42 @@ t73 = read_table(cv2.imread(os.path.join(ROOT, "samples", "hero_7d3s_board_8d9s8
 assert t73.hero_cards["ranks"] == ["7", "3"] and t73.hero_cards["suits"] == ["d", "s"], t73.hero_cards
 assert [(c["rank"], c["suit"]) for c in t73.board] == [("8", "d"), ("9", "s"), ("8", "c")], t73.board
 # the app's 6-seat table: side seats sit low, beside the bottom of the felt (an 8-seat anchor misses them).
-# The HUD's own annotated view, so its drawn boxes clip a FOLD label; the seats are what's checked here
+# The HUD's own annotated view, so its drawn boxes clip a FOLD label; the seats and dealer button still work
 t6 = read_table(cv2.imread(os.path.join(ROOT, "samples", "table6_annotated_left_right_seats.webp")))
 assert len(t6.seats) == 6 and [s.idx for s in t6.seats if s.present] == [0, 1, 2, 4, 5], [s.present for s in t6.seats]
 assert t6.seats[1].stack == 47.3 and t6.seats[1].has_cards and t6.seats[5].stack == 49.6 and t6.button_seat == 5
+assert t6.seats[5].folded and not t6.seats[1].folded    # clipped FOLD badge on seat 5 still detected via dimming
+sp6 = derive_spot(t6)
+assert sp6["hero_pos"] == "SB" and sp6["n_players"] == 5 and sp6["blind_source"] == "dealer button", sp6
+
+# cash game screenshots (optional local UI captures): shorter felt (fh/fw ~ 0.419), green Sweeps Coin
+# icons in front of pot/stacks, faded FOLD badges on folded seats, and POST badges
+_cash_act_p = os.path.join(ROOT, "samples", "ui", "cash_act.png")
+_cash_pre_p = os.path.join(ROOT, "samples", "ui", "cash_before_hero_act.png")
+if os.path.exists(_cash_act_p) and os.path.exists(_cash_pre_p):
+    ca = read_table(cv2.imread(_cash_act_p))
+    assert ca.ok and (ca.sb, ca.bb, ca.ante) == (0.01, 0.02, 0.0), (ca.error, ca.sb, ca.bb)
+    assert ca.pot == 4.0 and ca.button_seat == 6, (ca.pot, ca.button_seat)
+    assert [s.name for s in ca.seats] == [
+        "ilovebradenc..", "JonnyBDope", "SeasonRobin9.", "Sum Ting Won..",
+        "BigFishJessie", "WoodKoala3390", "Jerry Curls", "MRCIZZLE",
+    ], [s.name for s in ca.seats]
+    assert [s.stack for s in ca.seats] == [49.0, 75.0, 250.0, 199.0, 237.5, 199.0, 148.5, 201.5]
+    assert [s.idx for s in ca.seats if s.folded] == [1, 2, 4, 6], [(s.idx, s.labels) for s in ca.seats]
+    assert ca.hero_cards["ranks"] == ["9", "6"] and ca.hero_cards["suits"][1] == "h" and ca.hero_cards["suited"] is False, ca.hero_cards
+    sp_ca = derive_spot(ca)
+    assert sp_ca["type"] == "LIMPED" and sp_ca["hero_pos"] == "BB" and sp_ca["n_players"] == 8, sp_ca
+    assert sp_ca["blind_source"] == "dealer button" and not sp_ca["warnings"], sp_ca
+
+    cp = read_table(cv2.imread(_cash_pre_p))
+    assert cp.ok and cp.pot == 3.5 and cp.button_seat == 6 and cp.sb_seat == 7 and cp.bb_seat == 0
+    assert all(s.name for s in cp.seats) and cp.seats[7].name == "MRCIZZLE", [s.name for s in cp.seats]
+    assert all(s.has_cards for s in cp.seats), [(s.idx, s.card_back_frac) for s in cp.seats]
+    assert not any(s.folded for s in cp.seats), [(s.idx, s.labels) for s in cp.seats]
+    assert "post" in cp.seats[3].labels and "post" in cp.seats[5].labels
+    sp_cp = derive_spot(cp)
+    assert sp_cp["hero_pos"] == "BB" and sp_cp["n_players"] == 8 and not sp_cp["warnings"], sp_cp
+    print("cash game screenshots OK: 8 names, pot, dealer button, card backs, folds and positions")
 # rank templates (an alternative to the recogniser, not wired in: on the recordings it ties with it)
 from preflop_hud import rank_templates as rt  # noqa: E402
 from preflop_hud.layout import DEFAULT_LAYOUT as _L  # noqa: E402

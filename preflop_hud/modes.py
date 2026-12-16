@@ -8,7 +8,7 @@ are ICM-aware, everything else is shown as chip EV with a note.
 """
 from __future__ import annotations
 
-DEFAULT_GAME = {"mode": "tournament", "icm_stage": None, "rake_pct": 5.0, "rake_cap": 3.0}
+DEFAULT_GAME = {"mode": "tournament", "profile": "gto", "icm_stage": None, "rake_pct": 5.0, "rake_cap": 3.0}
 
 # stage presets of a 1,000-player tournament (15% paid), as in GTOpen's Preflop Lab
 ICM_STAGES = {
@@ -28,6 +28,9 @@ def normalize(game) -> dict:
     g.update({k: v for k, v in (game or {}).items() if k in DEFAULT_GAME})
     if g["mode"] not in ("tournament", "cash"):
         raise ValueError(f"unknown mode {g['mode']!r} (tournament or cash)")
+    g["profile"] = str(g.get("profile") or "gto").strip().lower()
+    if g["profile"] not in ("gto", "exploit"):
+        raise ValueError(f"unknown profile {g['profile']!r} (gto or exploit)")
     if g["mode"] == "cash" or g["icm_stage"] in ("", "chip", "none"):
         g["icm_stage"] = None
     if g["icm_stage"] is not None and g["icm_stage"] not in ICM_STAGES:
@@ -66,9 +69,11 @@ def gtopen_tag(game) -> str:
 
 def describe(game) -> str:
     g = normalize(game)
+    prof = " · Exploit" if g["profile"] == "exploit" else ""
     if g["mode"] == "cash":
-        return f"Cash · {g['rake_pct']:g}% rake, {g['rake_cap']:g}bb cap"
-    return f"Tournament · ICM {ICM_STAGES[g['icm_stage']][0].lower()}" if g["icm_stage"] else "Tournament · chip EV"
+        return f"Cash{prof} · {g['rake_pct']:g}% rake, {g['rake_cap']:g}bb cap"
+    base = f"Tournament · ICM {ICM_STAGES[g['icm_stage']][0].lower()}" if g["icm_stage"] else "Tournament · chip EV"
+    return f"{base}{prof}"
 
 
 def standard_payouts(entrants=1000, paid_frac=0.15):

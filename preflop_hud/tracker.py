@@ -36,10 +36,18 @@ REAL_BUTTONS = ("BET", "RAISE", "CALL", "ALL-IN", "ALLIN")
 
 
 def hero_turn(st) -> bool:
-    """The hero is to act: the hero's seat is highlighted, or real action buttons are up (BET / CALL /
-    RAISE). Pre-action checkboxes shown while others act ("FOLD/CHECK", "CHECK", "CALL ANY") don't count."""
+    """The hero is to act: live blue action buttons are up, or the hero's seat timer is active.
+
+    Pre-action checkboxes shown while others act (dark-grey "Fold" / "Call 2 BB" / "Check/Fold" /
+    "Call Any") do NOT count. When a full screen read (`st.felt is not None`) finds no bright-blue
+    action buttons (`st.action_controls is None`), dark-grey buttons are treated as pre-action.
+    """
+    if getattr(st, "action_controls", None):
+        return True
     if any(s.idx == 0 and s.acting for s in st.seats):
         return True
+    if getattr(st, "felt", None) is not None and hasattr(st, "action_controls"):
+        return False
     btns = [str(b).upper() for b in (getattr(st, "hero_buttons", None) or [])]
     if any("/" in b or "ANY" in b for b in btns):
         return False
@@ -296,7 +304,7 @@ class Hand:
         seats = {s["idx"]: s for s in obs["seats"] if s["idx"] in self.players}
         # seats out of the hand in this frame (for closing a street swept in the same frame)
         gone_now = {i for i, s in seats.items()
-                    if i != 0 and ("fold" in s["labels"] or (not s["has_cards"] and not s["all_in"]))}
+                    if "fold" in s["labels"] or (i != 0 and not s["has_cards"] and not s["all_in"])}
         # 1. the board grew: close the street(s) before reading this frame's bets (they were swept)
         board = [c for c in obs["board"] if c[0] != "?"]
         target = {0: 0, 3: 1, 4: 2, 5: 3}.get(len(board))

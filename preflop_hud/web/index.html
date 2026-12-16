@@ -38,24 +38,47 @@
   .pill.error .dot, .pill.no_region .dot { background: var(--raise); }
   #timing { width: 178px; font-size: 12px; color: var(--faint); }
   @media (max-width: 1340px) { #timing { display: none; } }
-  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  .seg button { border: 0; border-radius: 0; background: var(--panel2); color: var(--muted); }
-  .seg button + button { border-left: 1px solid var(--line); }
-  .seg button.on { background: #1c3b4d; color: var(--text); }
-  /* tournament stage and the cash rake text share one slot, so switching modes moves nothing */
-  .modeslot { display: grid; width: 150px; align-items: center; }
-  .modeslot > * { grid-area: 1 / 1; min-width: 0; }
-  .modeslot .off { visibility: hidden; }
-  #rakeTxt { font-size: 12px; color: var(--muted); padding-left: 4px; }
-  select { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
-    padding: 6px 8px; font: inherit; font-size: 13px; }
+  /* two profile/format switches (GTO/Exploit & MTT/Cash) */
+  .sw-group { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; height: 32px;
+    border-radius: 999px; background: var(--panel2); border: 1px solid var(--line); }
+  .sw-lbl { border: 0; border-radius: 4px; background: transparent; padding: 2px 3px; font-size: 12.5px;
+    font-weight: 500; color: var(--faint); cursor: pointer; transition: color .15s; }
+  .sw-lbl:hover { border-color: transparent; color: var(--text); }
+  .sw-lbl.on { color: #7cd8ff; font-weight: 700; }
+  .sw-lbl.on.exp { color: #ffd48a; }
+  .sw-lbl.on.cash { color: #7ae594; }
+  .sw-track { position: relative; width: 32px; height: 18px; padding: 0; border-radius: 999px;
+    background: #1c3b4d; border: 1px solid #2c6b8c; display: inline-flex; align-items: center;
+    cursor: pointer; transition: background-color .18s, border-color .18s; }
+  .sw-track:hover { border-color: var(--accent); }
+  .sw-track .sw-thumb { position: absolute; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+    background: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.45); transition: transform .18s ease; }
+  .sw-track.right .sw-thumb { transform: translateX(14px); }
+  #profTrack.right { background: #5a3a0f; border-color: #c98a26; }
+  #modeTrack.right { background: #1a472a; border-color: #3fae5a; }
+  .icm-group { gap: 2px; padding: 3px 4px; }
+  .icm-btn { border: 1px solid transparent; border-radius: 999px; background: transparent;
+    padding: 2px 8px; height: 24px; line-height: 18px; font-size: 12px; font-weight: 500;
+    color: var(--faint); cursor: pointer; transition: color .15s, background-color .15s, border-color .15s; }
+  .icm-btn:hover { color: var(--text); border-color: transparent; }
+  .icm-btn.on { color: #7cd8ff; background: #1c3b4d; border-color: #2c6b8c; font-weight: 700; }
+  .icm-btn.on.icm-live { color: #ffd48a; background: #4a3110; border-color: #b87e24; }
+  .bp-pill { max-width: 156px; font-size: 11.5px; padding: 3px 9px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--muted); cursor: pointer;
+    transition: border-color .15s; }
+  .bp-pill:hover { border-color: var(--accent); }
+  .bp-pill.warn { color: var(--warn); border-color: #6b5313; }
+  .bp-pill.ok { color: #9cd2b0; border-color: #264d33; }
+  @media (max-width: 1180px) { .bp-pill { display: none; } }
   button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
     padding: 6px 12px; font: inherit; cursor: pointer; white-space: nowrap; transition: border-color .15s, background-color .15s; }
   button:hover { border-color: var(--accent); }
   button:disabled { opacity: .7; cursor: default; }
   button.primary { background: #1c3b4d; border-color: #2c6b8c; }
+  button.warn { color: var(--warn); border-color: #6b5313; }
+  button.armed { background: #4a2d10; border-color: #d9822b; color: #ffd48a; font-weight: 600; }
   /* fixed widths: the labels change ("Pause"/"Resume", "■ Stop (123)") but the buttons don't */
-  #btnRegion { width: 126px; } #btnPause { width: 78px; } #btnRecord { width: 122px; } #btnFrame { width: 112px; }
+  #btnDataDir { width: 106px; } #btnRegion { width: 126px; } #btnAutoAct { width: 118px; } #btnPause { width: 78px; } #btnRecord { width: 122px; } #btnFrame { width: 112px; }
 
   /* ---------------------------------------------------------------- page frame */
   .viewport { flex: 1 1 auto; min-height: 500px; padding: var(--gap); container-type: size; }
@@ -227,10 +250,32 @@
   .notes li.err { color: var(--raise); }
   .notes li.none { list-style: none; margin-left: -18px; color: var(--faint); }
 
-  /* capture: over the page, so opening it moves nothing */
+  /* capture & settings modal: over the page, so opening them moves nothing */
   #capture { position: fixed; inset: 0; z-index: 15; display: grid; place-items: center; padding: 70px 24px 24px;
     background: rgba(8, 10, 13, .88); cursor: zoom-out; }
   #frame { max-width: 100%; max-height: 100%; min-height: 0; border-radius: 8px; border: 1px solid var(--line2); }
+  .modal-backdrop { position: fixed; inset: 0; z-index: 18; display: grid; place-items: center; padding: 24px;
+    background: rgba(8, 10, 13, .82); }
+  .modal-box { width: min(600px, 100%); background: var(--panel); border: 1px solid var(--line2);
+    border-radius: 12px; padding: 18px 20px; box-shadow: 0 12px 36px rgba(0,0,0,.6); }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .modal-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  .modal-x { padding: 2px 9px; font-size: 18px; line-height: 1.2; border-radius: 6px; }
+  .modal-box code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px;
+    background: var(--panel2); padding: 1px 5px; border-radius: 4px; color: var(--accent); }
+  .modal-row { display: flex; gap: 8px; margin-top: 10px; }
+  .modal-input { flex: 1 1 auto; min-width: 0; background: var(--bg); color: var(--text);
+    border: 1px solid var(--line2); border-radius: 8px; padding: 8px 10px;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .modal-input:focus { outline: none; border-color: var(--accent); }
+  .modal-err { margin-top: 8px; font-size: 12.5px; color: var(--raise); }
+  .modal-status { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--panel2);
+    border: 1px solid var(--line); font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+  .modal-status .st-ok { color: #9cd2b0; font-weight: 600; }
+  .modal-status .st-warn { color: var(--warn); font-weight: 600; }
+  .modal-status .st-path { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px;
+    color: var(--faint); word-break: break-all; margin-top: 4px; }
+  .modal-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
   #tip { position: fixed; pointer-events: none; background: #0b0d11; border: 1px solid var(--line2);
     padding: 6px 9px; border-radius: 8px; font-size: 12px; display: none; z-index: 20; white-space: nowrap;
     box-shadow: 0 6px 18px rgba(0,0,0,.45); }
@@ -273,17 +318,26 @@
     <span class="clip" id="timing"></span>
   </div>
   <div class="controls">
-    <span class="seg" role="group" aria-label="Game type">
-      <button id="modeTour" title="Tournament: antes read from the pot; chip EV or an ICM stage">Tournament</button>
-      <button id="modeCash" title="Cash: rake on pots that see a flop, 2.5bb opens">Cash</button>
-    </span>
-    <span class="modeslot">
-      <select id="icmStage" title="Tournament stage. ICM charts need a GTOpen export for that stage; other spots show chip EV">
-        <option value="">Chip EV</option>
-      </select>
-      <span class="clip off" id="rakeTxt"></span>
-    </span>
+    <div class="sw-group" id="swProfile" role="group" aria-label="Strategy profile" title="Switch between GTO and Exploit solver profiles">
+      <button type="button" class="sw-lbl on" id="profGto" title="Pure GTO blueprints and charts">GTO</button>
+      <button type="button" class="sw-track" id="profTrack" role="switch" aria-checked="false" aria-label="Toggle GTO or Exploit profile"><span class="sw-thumb"></span></button>
+      <button type="button" class="sw-lbl" id="profExploit" title="Exploitative blueprints (falls back to GTO when no exploit .bp is installed yet)">Exploit</button>
+    </div>
+    <div class="sw-group" id="swMode" role="group" aria-label="Game format" title="Switch between MTT (antes, chip EV / ICM) and Cash (rake, cash sizes)">
+      <button type="button" class="sw-lbl on" id="modeMtt" title="MTT: tournament antes, no rake">MTT</button>
+      <button type="button" class="sw-track" id="modeTrack" role="switch" aria-checked="false" aria-label="Toggle MTT or Cash format"><span class="sw-thumb"></span></button>
+      <button type="button" class="sw-lbl" id="modeCash" title="Cash: rake on pots that see a flop, 2.5bb opens">Cash</button>
+    </div>
+    <div class="sw-group icm-group" id="swIcm" role="group" aria-label="Tournament ICM stage" title="Select tournament ICM stage (Phase 5 ICM preflop charts)">
+      <button type="button" class="icm-btn on" id="icmChip" data-stage="" title="Chip EV (standard MTT, early and mid stages)">Chip EV</button>
+      <button type="button" class="icm-btn" id="icmBubble" data-stage="bubble" title="Money bubble (152 left, 150 paid · 8-max 10–50bb)">Bubble</button>
+      <button type="button" class="icm-btn" id="icmT2" data-stage="t2" title="Two tables left (16 left · 8-max 10–50bb)">T2</button>
+      <button type="button" class="icm-btn" id="icmFt" data-stage="ft" title="Final table (3–8 handed · 10–50bb)">FT</button>
+    </div>
+    <span class="bp-pill clip" id="bpTxt" role="button" tabindex="0"></span>
+    <button id="btnDataDir" title="Point the HUD to the folder where you extracted the solver data zip files (saved in config.json)">Data folder</button>
     <button class="primary" id="btnRegion" title="Drag a box around the poker table">Select region</button>
+    <button id="btnAutoAct" title="Automatically click the HUD's recommended action when live blue action buttons are up (never pre-action)">Auto-Act: OFF</button>
     <button id="btnPause">Pause</button>
     <button id="btnRecord" title="Save every read (frame + tracked action) to recordings/. Advice is off while recording: no charts, no hand advice, no solving">Record</button>
     <button id="btnFrame" title="The last frame with every OCR box labelled">Show capture</button>
@@ -361,6 +415,31 @@
 </main>
 </div>
 <div id="capture" hidden><img id="frame" alt="capture with OCR overlay"></div>
+<div id="dataModal" class="modal-backdrop" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="dataModalTitle">
+    <div class="modal-head">
+      <h2 id="dataModalTitle">Solver Data Folder</h2>
+      <button type="button" class="modal-x" id="btnDataClose" aria-label="Close">×</button>
+    </div>
+    <p class="sub" style="margin:6px 0 10px">
+      Download the MTT and/or Cash data zip file(s), extract them into a folder (either directly or as subfolders),
+      then point the HUD to that folder. Saved to <code>config.json</code> as <code>solver_v2_data_dir</code>.
+    </p>
+    <div class="modal-row">
+      <input type="text" id="dataDirInput" class="modal-input"
+             placeholder="e.g. D:\PokerData (leave blank for local data/solver_v2)" spellcheck="false">
+      <button type="button" id="btnDataBrowse">Browse…</button>
+    </div>
+    <div id="dataDirError" class="modal-err" hidden></div>
+    <div id="dataDirStatus" class="modal-status"></div>
+    <div class="modal-actions">
+      <button type="button" id="btnDataReset" title="Clear custom folder and use repo-local data/solver_v2">Use default</button>
+      <span style="flex:1"></span>
+      <button type="button" id="btnDataCancel">Cancel</button>
+      <button type="button" class="primary" id="btnDataSave">Save &amp; reload</button>
+    </div>
+  </div>
+</div>
 <div id="tip"></div>
 
 <script>
@@ -485,6 +564,10 @@ function postflopHtml(pf) {
   const info = [];
   if (pf.line) info.push(`Preflop: ${esc(pf.line)}`);
   if (pf.ranges) info.push(`Ranges: ${esc(pf.ranges)}`);
+  if (pr.blueprint) {
+    const bpProf = pr.blueprint_profile ? ` (${pr.blueprint_profile.toUpperCase()})` : "";
+    info.push(`Blueprint: ${esc(pr.blueprint)}${esc(bpProf)}`);
+  }
   if (solve) info.push(esc(solve));
   let foot = info.length ? `<div class="sub">${info.join("<br>")}</div>` : "";
   if (pf.notes && pf.notes.length) foot += `<ul class="notes" style="overflow:visible">${pf.notes.map(n => `<li class="warn">${esc(n)}</li>`).join("")}</ul>`;
@@ -502,22 +585,24 @@ function renderChart(chart, hero) {
   if (chart && chart.freqs) {
     badgeHtml = chart.override ? '<span class="badge override">your ranges</span>'
       : chart.source === "preflop_lib" ? '<span class="badge exact">Exact Preflop Library</span>'
-      : chart.source === "solver_v2" ? '<span class="badge exact">solver_v2 · multiway</span>'
+      : chart.source === "solver_v2" ? (chart.profile === "exploit" ? '<span class="badge exact">solver_v2 · Exploit</span>' : '<span class="badge exact">solver_v2 · multiway</span>')
       : chart.source === "gtopen" && chart.multiway ? '<span class="badge approx">GTOpen · multiway, rough</span>'
+      : chart.source === "gtopen" && /ICM/i.test(chart.method || "") ? '<span class="badge exact">GTOpen · ICM</span>'
       : chart.source === "gtopen" ? '<span class="badge exact">GTOpen · learned flop values</span>'
       : chart.solver ? '<span class="badge exact">solver · postflop modelled</span>'
       : chart.approx ? '<span class="badge approx">approximate</span>' : '<span class="badge exact">computed</span>';
   } else if (pf && pf.advice) {
     if (pr.engine === "solver_v2") {
       const w = (pr.n_players || 2) > 2 ? `${pr.n_players}-way` : "HU";
+      const ep = pr.blueprint_profile === "exploit" ? " · Exploit" : "";
       if (pr.turn_valuenet) {
-        badgeHtml = '<span class="badge exact">solver_v2 · TurnValueNet</span>';
+        badgeHtml = `<span class="badge exact">solver_v2 · TurnValueNet${ep}</span>`;
       } else if (pr.exact_hu) {
-        badgeHtml = '<span class="badge exact">solver_v2 · exact CFR+</span>';
+        badgeHtml = `<span class="badge exact">solver_v2 · exact CFR+${ep}</span>`;
       } else if ((pr.n_players || 2) <= 3 && (pr.has_blueprint || pr.street === "river")) {
-        badgeHtml = `<span class="badge exact">solver_v2 · ${w} live</span>`;
+        badgeHtml = `<span class="badge exact">solver_v2 · ${w} live${ep}</span>`;
       } else {
-        badgeHtml = `<span class="badge approx">solver_v2 · ${w} live</span>`;
+        badgeHtml = `<span class="badge approx">solver_v2 · ${w} live${ep}</span>`;
       }
     } else {
       const dev = pr.gpu ? "GPU" : "CPU";
@@ -636,7 +721,7 @@ function seatRow(s) {
     : first === "sitting_out" ? '<span class="chip">sitting out</span>'
     : first ? `<span class="chip">${esc(first.replace(/_/g, " "))}</span>` : "";
   const name = s.name || "(seat " + s.idx + ")";
-  return `<tr class="${s.idx === 0 ? "me" : out ? "out" : ""}"><td>${esc(s.pos || "?")}</td><td title="${esc(name)}">${esc(name)}</td>` +
+  return `<tr class="${s.idx === 0 ? (out ? "me out" : "me") : out ? "out" : ""}"><td>${esc(s.pos || "?")}</td><td title="${esc(name)}">${esc(name)}</td>` +
     `<td class="num">${s.stack != null ? s.stack : "?"}</td><td class="num">${s.bet ? s.bet : ""}</td><td title="${esc(all)}">${chip}</td></tr>`;
 }
 
@@ -674,8 +759,12 @@ function renderSpot(st) {
   const now = Date.now();
   if (flash && flash.until < now) flash = null;
   const err = st.error || t.error;
+  const act = st.last_action;
+  const actNote = act ? li(act.ok ? "" : "warn",
+    act.ok ? `Auto-Act: ${act.summary}` + (act.actual_bb != null && act.target_bb != null ? ` [set ${act.actual_bb}bb]` : "")
+           : `Auto-Act skipped: ${act.reason || "aborted"}`) : "";
   const notes =
-    (err ? li("err", err) : "") + (flash ? li(flash.cls, flash.text) : "") +
+    (err ? li("err", err) : "") + (flash ? li(flash.cls, flash.text) : "") + actNote +
     (sp.warnings || []).map(w => li("warn", w)).join("") +
     reasons(st).map(r => li("warn", r)).join("") +
     (st.override_errors || []).map(e => li("warn", "Range file: " + e)).join("") +
@@ -717,25 +806,94 @@ function renderStatus(st) {
   setClipped($("timing"), st.parse_ms ?
     `read in ${st.parse_ms} ms` + (st.table && st.table.ocr_device ? ` · OCR on ${st.table.ocr_device.toUpperCase()}` : "") : "");
   setText($("btnPause"), st.paused ? "Resume" : "Pause");
+  const aa = $("btnAutoAct");
+  setText(aa, st.auto_act ? "Auto-Act: ON" : "Auto-Act: OFF");
+  aa.classList.toggle("armed", !!st.auto_act);
   const rec = $("btnRecord");
   setText(rec, st.recording ? `■ Stop (${st.recording.frames})` : "Record");
   rec.classList.toggle("primary", !!st.recording);
+  const dBtn = $("btnDataDir"), dInfo = st.data;
+  if (dBtn && dInfo) {
+    const missing = (dInfo.missing_dirs && dInfo.missing_dirs.length > 0);
+    const emptyCfg = !!(dInfo.configured && !dInfo.blueprints);
+    dBtn.classList.toggle("warn", missing || emptyCfg);
+    const tip = missing
+      ? `Configured data folder not found: ${dInfo.missing_dirs.join(", ")} (click to change)`
+      : dInfo.configured
+        ? `Data folder: ${Array.isArray(dInfo.configured) ? dInfo.configured.join(" ; ") : dInfo.configured} (${dInfo.blueprints || 0} blueprints · click to change)`
+        : "Point the HUD to the folder where you extracted the solver data zip files (saved in config.json)";
+    setTitle(dBtn, tip);
+  }
   renderGame(st.game);
 }
+
+let curGame = { mode: "tournament", profile: "gto", icm_stage: null };
 
 function renderGame(g) {
   if (!g) return;
   const cash = g.mode === "cash";
-  $("modeTour").classList.toggle("on", !cash);
-  $("modeCash").classList.toggle("on", cash);
-  const sel = $("icmStage");
-  if (sel.options.length === 1 && g.stages) {
-    for (const [id, label] of Object.entries(g.stages)) sel.add(new Option("ICM · " + label, id));
+  const exploit = g.profile === "exploit";
+  const icm = cash ? null : (g.icm_stage || null);
+  curGame = { mode: cash ? "cash" : "tournament", profile: exploit ? "exploit" : "gto", icm_stage: icm };
+
+  $("profGto").className = "sw-lbl" + (!exploit ? " on" : "");
+  $("profExploit").className = "sw-lbl" + (exploit ? " on exp" : "");
+  $("profTrack").classList.toggle("right", exploit);
+  $("profTrack").setAttribute("aria-checked", exploit ? "true" : "false");
+
+  $("modeMtt").className = "sw-lbl" + (!cash ? " on" : "");
+  $("modeCash").className = "sw-lbl" + (cash ? " on cash" : "");
+  $("modeTrack").classList.toggle("right", cash);
+  $("modeTrack").setAttribute("aria-checked", cash ? "true" : "false");
+
+  const icmEl = $("swIcm");
+  if (icmEl) {
+    icmEl.hidden = cash;
+    const curStage = icm || "";
+    icmEl.querySelectorAll(".icm-btn").forEach(btn => {
+      const on = (btn.dataset.stage || "") === curStage;
+      btn.className = "icm-btn" + (on ? (curStage ? " on icm-live" : " on") : "");
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
   }
-  sel.classList.toggle("off", cash);
-  $("rakeTxt").classList.toggle("off", !cash);
-  if (document.activeElement !== sel) sel.value = g.icm_stage || "";
-  setClipped($("rakeTxt"), cash ? `${g.rake_pct}% rake, ${g.rake_cap}bb cap` : "");
+
+  const bp = g.blueprints;
+  const el = $("bpTxt");
+  if (!bp || !bp.selected) {
+    setText(el, "BP: none");
+    setClass(el, "bp-pill clip warn");
+    setTitle(el, "No .bp blueprint files found — click to set your extracted solver data folder");
+    return;
+  }
+  const mTag = bp.selected_mode === "mtt" ? "MTT" : "Cash";
+  const pTag = bp.selected_profile === "exploit" ? "Exp" : "GTO";
+  const iters = Number(bp.selected_iterations || 0);
+  const itTxt = iters >= 1e9 ? `${+(iters / 1e9).toFixed(1)}B` : iters >= 1e6 ? `${Math.round(iters / 1e6)}M` : "";
+  const shortTxt = exploit && !bp.profile_matched
+    ? `BP: ${bp.selected_players}m GTO (fallback)`
+    : `BP: ${bp.selected_players}m ${Math.round(bp.selected_stack)}bb ${bp.selected_profile === "exploit" ? "Exp" : bp.selected_buckets + "bkt"}`;
+  const tipLines = [
+    `Active blueprint: ${bp.selected} (${bp.selected_players}-max ${Math.round(bp.selected_stack)}bb ${mTag} · ${pTag} · ${bp.selected_buckets}bkt${itTxt ? " · " + itTxt : ""})`,
+  ];
+  if (bp.selected_dir) tipLines.push(`Location: ${bp.selected_dir}`);
+  const icmDesc = icm ? ((g.stages && g.stages[icm]) || icm) : null;
+  tipLines.push(cash ? `Cash rake: ${g.rake_pct}% (${g.rake_cap}bb cap)` : (icmDesc ? `MTT format: ICM ${icmDesc}, antes read from pot` : "MTT format: chip EV, antes read from pot"));
+  if (exploit && !bp.profile_matched) {
+    tipLines.push("No Exploit .bp installed for this format yet — using best GTO blueprint.");
+  }
+  if (bp.count) {
+    const counts = bp.gto_count != null
+      ? ` (${bp.gto_count} GTO · ${bp.exploit_count} Exploit · ${bp.mtt_count} MTT · ${bp.cash_count} Cash)`
+      : "";
+    tipLines.push(`Catalog: ${bp.count} blueprints${counts}`);
+  }
+  if (bp.dirs && bp.dirs.length) {
+    tipLines.push(`Dirs: ${bp.dirs.join(" ; ")}`);
+  }
+  tipLines.push("Click to configure solver data folder");
+  setText(el, shortTxt);
+  setClass(el, "bp-pill clip" + (exploit && !bp.profile_matched ? " warn" : " ok"));
+  setTitle(el, tipLines.join("\n"));
 }
 
 async function setGame(update) {
@@ -746,9 +904,15 @@ async function setGame(update) {
     if (!j.ok) say("Game type: " + j.error, "err");
   } catch (e) { say("Game type: server offline", "err"); }
 }
-$("modeTour").onclick = () => setGame({ mode: "tournament" });
-$("modeCash").onclick = () => setGame({ mode: "cash" });
-$("icmStage").onchange = (ev) => { ev.target.blur(); setGame({ icm_stage: ev.target.value || null }); };
+$("profGto").onclick = () => setGame({ profile: "gto" });
+$("profExploit").onclick = () => setGame({ profile: "exploit" });
+$("profTrack").onclick = () => setGame({ profile: curGame.profile === "exploit" ? "gto" : "exploit" });
+$("modeMtt").onclick = () => setGame({ mode: "tournament" });
+$("modeCash").onclick = () => setGame({ mode: "cash", icm_stage: null });
+$("modeTrack").onclick = () => setGame(curGame.mode === "cash" ? { mode: "tournament" } : { mode: "cash", icm_stage: null });
+document.querySelectorAll("#swIcm .icm-btn").forEach(btn => {
+  btn.onclick = () => setGame({ mode: "tournament", icm_stage: btn.dataset.stage || null });
+});
 
 function render(st) {
   state = st;
@@ -787,6 +951,12 @@ $("btnRegion").onclick = async (ev) => {
   setTimeout(() => { b.textContent = "Select region"; b.disabled = false; }, 1500);
 };
 $("btnPause").onclick = () => fetch("/api/pause", { method: "POST" });
+$("btnAutoAct").onclick = async () => {
+  try {
+    const j = await (await fetch("/api/auto-act", { method: "POST" })).json();
+    if (!j.ok && j.error) say("Auto-Act: " + j.error, "err");
+  } catch (e) { say("Auto-Act: server offline", "err"); }
+};
 $("btnRecord").onclick = async () => {
   try {
     const j = await (await fetch("/api/record", { method: "POST" })).json();
@@ -800,7 +970,126 @@ function showCapture(show) {
 }
 $("btnFrame").onclick = () => showCapture($("capture").hidden);
 $("capture").onclick = () => showCapture(false);
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("capture").hidden) showCapture(false); });
+
+// ------------------------------------------------------------ solver data folder modal
+function renderDataModalStatus(info) {
+  const box = $("dataDirStatus");
+  if (!info) { setHTML(box, "Loading…"); return; }
+  const lines = [];
+  if (info.missing_dirs && info.missing_dirs.length) {
+    lines.push(`<div class="st-warn">Configured folder not found: ${esc(info.missing_dirs.join(", "))}</div>`);
+  } else if (info.blueprints > 0) {
+    const breakdown = [];
+    if (info.mtt_blueprints != null) breakdown.push(`${info.mtt_blueprints} MTT`);
+    if (info.cash_blueprints != null) breakdown.push(`${info.cash_blueprints} Cash`);
+    if (info.gto_blueprints != null) breakdown.push(`${info.gto_blueprints} GTO`);
+    if (info.exploit_blueprints != null) breakdown.push(`${info.exploit_blueprints} Exploit`);
+    lines.push(`<div class="st-ok">Loaded ${info.blueprints} blueprint${info.blueprints === 1 ? "" : "s"}` +
+      (breakdown.length ? ` (${breakdown.join(" · ")})` : "") + `</div>`);
+  } else {
+    lines.push(`<div class="st-warn">No extracted .bp blueprints found yet</div>`);
+  }
+  if (info.zip_files && info.zip_files.length && !info.configured_blueprints) {
+    lines.push(`<div class="st-warn">Found unextracted archive(s): ${esc(info.zip_files.join(", "))} — extract the zip file(s) into this folder first.</div>`);
+  }
+  const extras = [];
+  if (info.preflop_charts != null) extras.push(`${info.preflop_charts} preflop chart${info.preflop_charts === 1 ? "" : "s"}`);
+  if (info.buckets != null) extras.push(`${info.buckets} bucket table${info.buckets === 1 ? "" : "s"}`);
+  extras.push(info.turn_net ? `TurnValueNet: ${info.turn_net}` : "TurnValueNet: none");
+  lines.push(`<div>${esc(extras.join(" · "))}</div>`);
+  if (info.resolved_dirs && info.resolved_dirs.length) {
+    lines.push(`<div class="st-path">Active folders: ${esc(info.resolved_dirs.join(" ; "))}</div>`);
+  }
+  setHTML(box, lines.join(""));
+}
+
+function setDataErr(msg) {
+  const el = $("dataDirError");
+  if (!msg) { el.hidden = true; el.textContent = ""; return; }
+  el.textContent = msg;
+  el.hidden = false;
+}
+
+async function openDataModal() {
+  setDataErr("");
+  $("dataModal").hidden = false;
+  renderDataModalStatus(state && state.data);
+  try {
+    const r = await fetch("/api/config", { cache: "no-store" });
+    const j = await r.json();
+    const cur = j.solver_v2_data_dir;
+    $("dataDirInput").value = Array.isArray(cur) ? cur.join("; ") : (cur || "");
+    renderDataModalStatus(j.data);
+  } catch (e) {
+    setDataErr("Could not reach HUD server.");
+  }
+  $("dataDirInput").focus();
+}
+
+function closeDataModal() {
+  $("dataModal").hidden = true;
+  setDataErr("");
+}
+
+async function saveDataDir(val) {
+  setDataErr("");
+  const btn = $("btnDataSave");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ solver_v2_data_dir: val }),
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      setDataErr(j.error || "Failed to save folder.");
+      return;
+    }
+    const cur = j.solver_v2_data_dir;
+    $("dataDirInput").value = Array.isArray(cur) ? cur.join("; ") : (cur || "");
+    renderDataModalStatus(j.data);
+    const nBp = (j.data && j.data.configured_blueprints != null ? j.data.configured_blueprints : (j.data && j.data.blueprints)) || 0;
+    const label = cur ? (Array.isArray(cur) ? cur.join("; ") : cur) : "default (data/solver_v2)";
+    say(`Solver data folder set to ${label} (${(j.data && j.data.blueprints) || 0} blueprints loaded)`);
+    if (nBp > 0 || !cur) closeDataModal();
+  } catch (e) {
+    setDataErr("Server offline — could not save config.json.");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnDataDir").onclick = openDataModal;
+$("bpTxt").onclick = openDataModal;
+$("bpTxt").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openDataModal(); } };
+$("btnDataClose").onclick = closeDataModal;
+$("btnDataCancel").onclick = closeDataModal;
+$("dataModal").onclick = e => { if (e.target === $("dataModal")) closeDataModal(); };
+$("btnDataSave").onclick = () => saveDataDir($("dataDirInput").value);
+$("btnDataReset").onclick = () => saveDataDir("");
+$("dataDirInput").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); saveDataDir($("dataDirInput").value); } };
+$("btnDataBrowse").onclick = async () => {
+  setDataErr("");
+  const b = $("btnDataBrowse");
+  b.disabled = true; b.textContent = "Choosing…";
+  try {
+    const r = await fetch("/api/browse-data-dir", { method: "POST" });
+    const j = await r.json();
+    if (j.ok && j.path) $("dataDirInput").value = j.path;
+    else if (j.error) setDataErr(j.error);
+  } catch (e) {
+    setDataErr("Could not open folder picker — paste the folder path manually.");
+  } finally {
+    b.textContent = "Browse…"; b.disabled = false;
+  }
+};
+
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  if (!$("dataModal").hidden) closeDataModal();
+  else if (!$("capture").hidden) showCapture(false);
+});
 
 // tooltip
 const tip = $("tip");

@@ -64,11 +64,19 @@ def _postflop(chart, pf):
                 it_txt = _fmt_iters(it) if it else "live search"
                 sec_txt = f" in {secs:g}s" if secs is not None else ""
                 way_txt = f"{n_p}-way" if n_p > 2 else "HU"
+                bp_iters = int(pr.get("blueprint_iters") or 0)
+                if bp_iters >= 1_000_000_000:
+                    bp_tag = f"{bp_iters / 1e9:g}B"
+                elif bp_iters >= 1_000_000:
+                    bp_tag = f"{bp_iters // 1_000_000}M"
+                else:
+                    bp_tag = "5B"
+                bp_prof = " Exploit" if pr.get("blueprint_profile") == "exploit" else ""
                 if st == "river" and it >= V2_MIN_ITERS:
                     solved_detail = f"solver_v2 · {way_txt} river ({it_txt}{sec_txt}) · high confidence"
                 elif has_bp and n_p <= 3 and it >= V2_MIN_ITERS:
                     st_txt = f" {st}" if st else ""
-                    solved_detail = f"solver_v2 · {way_txt}{st_txt} ({it_txt}{sec_txt}) · 5B blueprint"
+                    solved_detail = f"solver_v2 · {way_txt}{st_txt} ({it_txt}{sec_txt}) · {bp_tag}{bp_prof} blueprint"
                 elif n_p >= 4:
                     reasons.append(f"solver_v2 {way_txt} search ({it_txt}{sec_txt}; 4+ way continuations approximated)")
                 elif not has_bp:
@@ -141,7 +149,9 @@ def rate(chart, hero=None, spot=None):
     if chart.get("source") == "preflop_lib":
         detail = "Exact Preflop Library · multi-sizing GPU solve"
     elif chart.get("source") == "solver_v2":
-        detail = "solver_v2 blueprint · multiway postflop played out"
+        detail = ("solver_v2 Exploit blueprint · preflop & multiway"
+                  if chart.get("profile") == "exploit"
+                  else "solver_v2 blueprint · multiway postflop played out")
     elif chart.get("source") == "gtopen":
         detail = "GTOpen chart for this spot"
     elif "jam/fold equilibrium" in method:

@@ -91,11 +91,16 @@ def get_ocr():
 
 # ----------------------------------------------------------------- parsing helpers
 AMOUNT_RE = re.compile(r"^\$?(\d[\d,]*\.?\d*|\.\d+)([KM])?(BB)?$")
+# Cash games put a green Sweeps Coin circle icon in front of amounts; OCR sometimes reads that icon
+# as "O", "@", "©", "C", "G", "Q" (e.g. "POT: O4 BB", "O 199 BB", "@49 BB").
+COIN_BB_RE = re.compile(r"^[O@©®°•●○◎◉CGQ](\d[\d,]*\.?\d*|\.\d+)([KM])?(BB)$")
+COIN_SEP_RE = re.compile(r"^(?:[@©®°•●○◎◉]\s*|[O0]\s+)\$?(\d[\d,]*\.?\d*|\.\d+)([KM])?(BB)?$")
 BLINDS_RE = re.compile(r"(\d[\d,.]*[KM]?)/(\d[\d,.]*[KM]?)(?:[(（](\d[\d,.]*[KM]?)[)）])?")
 LABELS = {
     "FOLD": "fold", "FOLDED": "fold", "SB": "sb", "BB": "bb", "SITTINGOUT": "sitting_out",
-    "SITOUT": "sitting_out", "ALLIN": "allin", "ALL-IN": "allin", "CALL": "call", "CHECK": "check",
-    "RAISE": "raise", "BET": "bet", "D": "dealer",
+    "SITOUT": "sitting_out", "WAITFORBB": "sitting_out", "WAITINGFORBB": "sitting_out",
+    "AWAY": "sitting_out", "ALLIN": "allin", "ALL-IN": "allin", "CALL": "call", "CHECK": "check",
+    "RAISE": "raise", "BET": "bet", "POST": "post", "STRADDLE": "straddle", "D": "dealer",
 }
 
 
@@ -116,10 +121,13 @@ def _norm_text(t: str) -> str:
 
 def parse_amount(t: str):
     """Returns (value, is_bb) or None.  '19.7BB' -> (19.7, True); '8,800' -> (8800, False)."""
-    t = _norm_text(t)
-    if t in ("ALLIN", "ALL-IN"):
+    raw = t.strip().upper().replace("O.", "0.")
+    norm = _norm_text(t)
+    if norm in ("ALLIN", "ALL-IN"):
         return None
-    m = AMOUNT_RE.match(t)
+    if norm == "OBB":
+        return 0.0, True
+    m = AMOUNT_RE.match(norm) or COIN_BB_RE.match(norm) or COIN_SEP_RE.match(raw)
     if not m:
         return None
     try:
@@ -166,12 +174,14 @@ class TableState:
     seats: list = field(default_factory=list)
     button_seat: int | None = None
     button_source: str = ""
+    button_xy: list | None = None    # pixel [x, y] of the detected dealer button (for debug overlay)
     sb_seat: int | None = None
     bb_seat: int | None = None
     hero_cards: dict | None = None
     board: list = field(default_factory=list)   # community cards, left to right: {rank, suit, color}
     to_call_hint: float | None = None   # from the "Call X" action button
     hero_buttons: list = field(default_factory=list)
+    action_controls: dict | None = None  # live blue hero action buttons + slider controls (None on pre-action)
     felt: list | None = None
     ocr_ms: int = 0
     texts: list = field(default_factory=list)  # for the debug overlay
@@ -199,21 +209,29 @@ def find_felt(img, lay):
         for lo, hi in ranges:
             m |= cv2.inRange(hsv, tuple(lo), tuple(hi))
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        n, _, st, _ = cv2.connectedComponentsWithStats(m)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m)
         if n < 2:
             continue
         i = 1 + int(np.argmax(st[1:, 4]))
-        if best is None or st[i, 4] > best[4]:
-            best = st[i]
+        if best is None or st[i, 4] > best[0][4]:
+            best = (st[i], lab == i)
     if best is None:
         return None
-    x, y, w, h, area = best
+    (x, y, w, h, area), mask = best
     if area < 0.05 * img.shape[0] * img.shape[1]:
         return None
+    # Trim narrow top/bottom protrusions caused by a green avatar touching the top rail: the real
+    # felt oval has wide flat top and bottom edges (~50% of fw), while an avatar protrusion is < 5%.
+    row_counts = mask[y:y + h, x:x + w].sum(axis=1)
+    wide = np.flatnonzero(row_counts >= 0.10 * w)
+    if wide.size:
+        y = int(y + wide[0])
+        h = int(wide[-1] - wide[0] + 1)
     return int(x), int(y), int(w), int(h)
 
 
 def card_back_fraction(img, box):
+    """Fraction of card-colored pixels (grey card backs or white face-up showdown cards) in box."""
     x0, y0, x1, y1 = box
     H, W = img.shape[:2]
     x0, x1 = max(0, x0), min(W, x1)
@@ -221,16 +239,272 @@ def card_back_fraction(img, box):
     if x1 - x0 < 4 or y1 - y0 < 4:
         return 0.0
     hsv = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-    m = (hsv[..., 1] < 60) & (hsv[..., 2] > 90) & (hsv[..., 2] < 235)
+    m = (hsv[..., 1] < 60) & (hsv[..., 2] > 90)
     return float(m.mean())
 
 
+def _hero_cards_dimmed(img, felt, lay) -> bool:
+    """True when hero's hole cards are visibly dimmed/folded on the felt (no bright white faces,
+    but greyed-out card faces sitting in hero_cards). Cash games dim hero's cards without a FOLD badge."""
+    fx, fy, fw, fh = felt
+    u0, v0, u1, v1 = lay["hero_cards"]
+    H, W = img.shape[:2]
+    x0, y0 = max(0, int(fx + u0 * fw)), max(0, int(fy + v0 * fh))
+    x1, y1 = min(W, int(fx + u1 * fw)), min(H, int(fy + v1 * fh))
+    crop = img[y0:y1, x0:x1]
+    if crop.size == 0:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    bright_white = float(((hsv[..., 1] < 40) & (hsv[..., 2] > 200)).mean())
+    if bright_white >= 0.08:
+        return False
+    dim_face = float(((hsv[..., 1] < 45) & (hsv[..., 2] >= 60) & (hsv[..., 2] <= 190)).mean())
+    return dim_face >= 0.12
+
+
+def _avatar_p90_v(hsv, felt, su, sv, seat_idx: int) -> float | None:
+    """90th-percentile brightness (HSV V) of a seat's avatar circle.
+
+    Folded seats dim their avatar (~40% brightness, p90 V ~ 62..140) while active seats stay bright
+    (~170..249). Used alongside missing cards to detect folded players in cash games where no
+    persistent FOLD text badge is drawn underneath their name.
+    """
+    fx, fy, fw, fh = felt
+    # Left/top-centre seats (u < 0.5) put the avatar to the right of the stack; right seats and
+    # hero (seat 0) put the avatar to the left of the stack (holds for both 6-seat and 8-seat).
+    side = 1 if (seat_idx != 0 and su < 0.5) else -1
+    cx = int(fx + (su + side * 0.095) * fw)
+    cy = int(fy + (sv - 0.04) * fh)
+    r = max(4, int(0.022 * fw))
+    H, W = hsv.shape[:2]
+    patch = hsv[max(0, cy - r):min(H, cy + r), max(0, cx - r):min(W, cx + r), 2]
+    if patch.size < 16:
+        return None
+    return float(np.percentile(patch, 90))
+
+
+def read_bet_box_bb(img, bet_box, bb: float | None, unit: str = "BB") -> float | None:
+    """Fast OCR of just the numeric bet-readout box above the Raise/Bet button. Returns BB or None."""
+    if img is None or not bet_box:
+        return None
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = [int(round(v)) for v in bet_box]
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(W, x1), min(H, y1)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    crop = img[y0:y1, x0:x1]
+    up = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    res, _ = get_ocr()(up)
+    for _, txt, _ in res or []:
+        a = parse_amount(txt)
+        if a:
+            v, is_bb = a
+            if is_bb or unit == "BB":
+                return float(v)
+            if bb and bb > 0:
+                return float(v) / float(bb)
+    return None
+
+
+def _find_blue_button_rects(img, felt) -> list[tuple[int, int, int, int]]:
+    """Find bright-blue live hero action button rectangles (x0, y0, x1, y1) in capture pixels.
+
+    Strips thin pulsing blue turn-glow borders along the window edges before closing text holes
+    inside buttons, and trims any residual thin glow protrusions so the rightmost Raise/All-In
+    button never fuses with the right window border.
+    """
+    fx, fy, fw, fh = felt
+    H, W = img.shape[:2]
+    y_lo = max(0, int(fy + 1.25 * fh))
+    if y_lo >= H - 8:
+        return []
+    hsv = cv2.cvtColor(img[y_lo:, :], cv2.COLOR_BGR2HSV)
+    bm = ((hsv[..., 0] >= 95) & (hsv[..., 0] <= 125) & (hsv[..., 1] > 120) & (hsv[..., 2] > 100)).astype(np.uint8)
+    # Remove thin horizontal/vertical blue border glows (typically 2-8px wide along the right/bottom
+    # window edges) BEFORE closing text holes inside buttons, so Raise/All-In can't bridge to them.
+    open_w = max(9, int(round(0.014 * fw))) | 1
+    open_h = max(5, int(round(0.014 * fh))) | 1
+    bm = cv2.morphologyEx(bm, cv2.MORPH_OPEN, np.ones((open_h, open_w), np.uint8))
+    bm = cv2.morphologyEx(bm, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(bm)
+    rects = []
+    for k in range(1, n):
+        bx, by, bw, bh, ba = stats[k]
+        if bw <= 0.08 * fw or bh <= 0.04 * fh:
+            continue
+        # Trim any residual narrow glow spikes attached to a button's edges before checking fill
+        comp = (lab[by:by + bh, bx:bx + bw] == k)
+        wide_r = np.flatnonzero(comp.sum(axis=1) >= 0.25 * bw)
+        tall_c = np.flatnonzero(comp.sum(axis=0) >= 0.25 * bh)
+        if not wide_r.size or not tall_c.size:
+            continue
+        r0, r1 = int(wide_r[0]), int(wide_r[-1]) + 1
+        c0, c1 = int(tall_c[0]), int(tall_c[-1]) + 1
+        tbw, tbh = c1 - c0, r1 - r0
+        tba = int(comp[r0:r1, c0:c1].sum())
+        if tbw > 0.08 * fw and tbh > 0.04 * fh and tba > 0.5 * tbw * tbh:
+            rects.append((int(bx + c0), int(by + r0 + y_lo), int(bx + c1), int(by + r1 + y_lo)))
+    rects.sort()
+    return rects
+
+
+def _parse_action_button_texts(items, to_bb):
+    """Classify a blue action button from [(raw_txt, norm_txt), ...]. Returns (kind, amount_bb) or None."""
+    joined_norm = "".join(n for _, n in items)
+    if "/" in joined_norm or "ANY" in joined_norm:
+        return "pre_action", None
+    kind = None
+    amt = None
+    for raw, tn in items:
+        if kind is None:
+            for kw, kname in (("FOLD", "fold"), ("CHECK", "check"), ("CALL", "call"),
+                              ("ALL-IN", "allin"), ("ALLIN", "allin"), ("RAISE", "raise"), ("BET", "bet")):
+                if tn.startswith(kw):
+                    kind = kname
+                    rest = tn[len(kw):]
+                    if rest.startswith("TO"):
+                        rest = rest[2:]
+                    a = parse_amount(rest)
+                    if a:
+                        amt = to_bb(a)
+                    break
+        if amt is None:
+            a = parse_amount(raw)
+            if a:
+                amt = to_bb(a)
+    return kind, amt
+
+
+def find_action_controls(img, felt, texts, bb: float | None, unit: str = "BB") -> dict | None:
+    """Detect live hero action buttons (bright blue) and slider/preset controls above them.
+
+    Returns None when it is not the hero's turn (dark-grey pre-action buttons have 0 blue blobs).
+    Every coordinate is in capture-image pixels (add region['left']/['top'] for physical screen px).
+    """
+    H, W = img.shape[:2]
+    rects = _find_blue_button_rects(img, felt)
+    if len(rects) < 2:
+        return None  # live hero turn always shows >= 2 blue buttons; pre-action bars are dark grey
+
+    def _to_bb(a):
+        v, is_bb = a
+        if is_bb or unit == "BB":
+            return float(v)
+        return float(v) / float(bb) if bb and bb > 0 else float(v)
+
+    buttons = {}
+    btn_list = []
+    for bx0, by0, bx1, by1 in rects:
+        # Bottom gradient of blue buttons fades dark, so allow +45% button height below by1 for 2nd-line amounts
+        pad_bot = max(24, int(0.45 * (by1 - by0)))
+        inside = [t for t in texts
+                  if (bx0 - 8) <= t["x"] <= (bx1 + 8) and (by0 - 8) <= t["y"] <= (by1 + pad_bot)]
+        inside.sort(key=lambda t: t["y"])
+        items = [(t["t"], t["n"]) for t in inside]
+        kind, amt = _parse_action_button_texts(items, _to_bb) if items else (None, None)
+        if kind == "pre_action":
+            return None
+        # Full-frame OCR occasionally drops the smaller top line ("Raise" / "All-In" / "Bet") inside
+        # a blue button while reading only "2 BB": retry with a fast 2x upscaled crop of that button.
+        label_texts = [t["t"].strip() for t in inside]
+        if kind is None:
+            cx0, cy0 = max(0, bx0 - 4), max(0, by0 - 4)
+            cx1, cy1 = min(W, bx1 + 4), min(H, by1 + pad_bot)
+            crop = img[cy0:cy1, cx0:cx1]
+            if crop.size > 0:
+                up = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                res, _ = get_ocr()(up)
+                up_items = sorted(
+                    ((sum(p[1] for p in box) / 4.0, txt, _norm_text(txt)) for box, txt, _ in (res or [])),
+                    key=lambda x: x[0],
+                )
+                kind, amt2 = _parse_action_button_texts([(r, n) for _, r, n in up_items], _to_bb)
+                if kind == "pre_action":
+                    return None
+                if amt is None:
+                    amt = amt2
+                if up_items:
+                    label_texts = [r.strip() for _, r, _ in up_items]
+        if kind is None:
+            continue
+        for t in inside:
+            if t["used"] is None:
+                t["used"] = "button"
+        entry = {
+            "kind": kind,
+            "label": " ".join(label_texts),
+            "amount": round(amt, 3) if amt is not None else None,
+            "box": [bx0, by0, bx1, by1],
+            "center": [round((bx0 + bx1) / 2.0, 1), round((by0 + by1) / 2.0, 1)],
+        }
+        buttons[kind] = entry
+        btn_list.append(entry)
+
+    if len(buttons) < 2:
+        return None
+
+    ax1 = max(b["box"][2] for b in btn_list)
+    ay0 = min(b["box"][1] for b in btn_list)
+    bw = float(np.median([b["box"][2] - b["box"][0] for b in btn_list]))
+
+    slider = None
+    if "raise" in buttons or "bet" in buttons:
+        # Calibrated from rightmost blue button's top-right corner (ax1, ay0) in units of one button width bw:
+        # matches both tournament (fh/fw=0.444) and cash (fh/fw=0.419) tables, 2-button or 3-button strips.
+        minus_pt = [round(ax1 - 2.005 * bw, 1), round(ay0 - 0.196 * bw, 1)]
+        plus_pt = [round(ax1 - 0.857 * bw, 1), round(ay0 - 0.196 * bw, 1)]
+        allin_pt = [round(ax1 - 0.295 * bw, 1), round(ay0 - 0.456 * bw, 1)]
+        bet_box = [
+            max(0, int(round(ax1 - 0.64 * bw))),
+            max(0, int(round(ay0 - 0.32 * bw))),
+            min(W, int(round(ax1 + 4))),
+            min(H, int(round(ay0 - 0.08 * bw))),
+        ]
+        # Prefer OCR centers when presets / bet readout were already read in the full pass
+        presets = {}
+        cur_bb = None
+        for t in texts:
+            if not (ax1 - 2.2 * bw <= t["x"] <= ax1 + 12):
+                continue
+            if (ay0 - 0.68 * bw) <= t["y"] <= (ay0 - 0.28 * bw):
+                tn = t["n"].replace("AIL-IN", "ALL-IN").replace("AILIN", "ALLIN")
+                if tn in ("ALL-IN", "ALLIN"):
+                    allin_pt = [round(t["x"], 1), round(t["y"], 1)]
+                    presets["allin"] = allin_pt
+                elif tn in ("2X", "3X", "4X", "MIN", "POT", "1/2", "2/3", "33%", "50%", "75%"):
+                    presets[tn.lower()] = [round(t["x"], 1), round(t["y"], 1)]
+            elif bet_box[0] <= t["x"] <= bet_box[2] and bet_box[1] <= t["y"] <= bet_box[3]:
+                a = parse_amount(t["t"])
+                if a:
+                    cur_bb = round(_to_bb(a), 3)
+        presets.setdefault("allin", allin_pt)
+        confirm = buttons.get("raise") or buttons.get("bet")
+        if cur_bb is None and confirm and confirm.get("amount") is not None:
+            cur_bb = confirm["amount"]
+        slider = {
+            "minus": minus_pt,
+            "plus": plus_pt,
+            "allin": allin_pt,
+            "presets": presets,
+            "bet_box": bet_box,
+            "current_bb": cur_bb,
+            "step_bb": 0.5,
+        }
+
+    return {"buttons": buttons, "slider": slider}
+
+
 def find_dealer_buttons(img, felt):
-    """White, round, roughly button-sized blobs near the felt."""
+    """White, round, roughly button-sized disks with dark ink ('D') inside, on/near the felt.
+
+    Rejects rectangular white badges (SB/BB), solid white avatar highlights, and off-felt icons
+    whose raw area/ellipse ratio (4/pi = 1.27 for a rectangle) used to outscore the real button.
+    """
     fx, fy, fw, fh = felt
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     g = cv2.inRange(hsv, (0, 0, 195), (180, 45, 255))
-    n, _, st, cen = cv2.connectedComponentsWithStats(g)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(g)
     out = []
     rmin, rmax = 0.018 * fw, 0.050 * fw
     for k in range(1, n):
@@ -238,12 +512,35 @@ def find_dealer_buttons(img, felt):
         if not (rmin < w < rmax and 0.8 < w / max(h, 1) < 1.25):
             continue
         circ = a / (math.pi * w * h / 4)
-        if circ < 0.6:
+        if not (0.55 <= circ <= 1.08):
             continue
         cx, cy = cen[k]
         u, v = (cx - fx) / fw, (cy - fy) / fh
-        if -0.15 < u < 1.15 and -0.25 < v < 1.15:
-            out.append((float(cx), float(cy), float(circ)))
+        if not (-0.02 < u < 1.02 and -0.08 < v < 0.96):
+            continue
+        patch = (lab[y:y + h, x:x + w] == k).astype(np.uint8)
+        cnts, _ = cv2.findContours(patch, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            continue
+        filled = np.zeros_like(patch)
+        cv2.drawContours(filled, cnts, -1, 1, -1)
+        filled_area = int(filled.sum())
+        fill_circ = filled_area / (math.pi * w * h / 4)
+        if not (0.75 <= fill_circ <= 1.12):
+            continue
+        cw, ch = max(1, int(0.15 * w)), max(1, int(0.15 * h))
+        corner = float(np.mean([
+            patch[:ch, :cw].mean(), patch[:ch, -cw:].mean(),
+            patch[-ch:, :cw].mean(), patch[-ch:, -cw:].mean(),
+        ]))
+        if corner > 0.25:
+            continue
+        v_patch = hsv[y:y + h, x:x + w, 2]
+        dark = float(((filled > 0) & (v_patch < 140)).sum()) / max(1, filled_area)
+        if dark < 0.04:
+            continue
+        score = 1.0 - abs(fill_circ - 1.0) - corner - abs(w / max(h, 1) - 1.0) * 0.5
+        out.append((float(cx), float(cy), float(score)))
     return out
 
 
@@ -846,7 +1143,8 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     # ---- pot
     for t in texts:
         if t["n"].startswith("POT") and t["used"] is None:
-            a = parse_amount(t["n"].split(":")[-1].replace("POT", ""))
+            pot_s = t["n"].split(":")[-1].replace("POT", "")
+            a = parse_amount(pot_s) or parse_amount(re.sub(r"^[^0-9.$]+", "", pot_s))
             if a:
                 st.pot = a[0] if a[1] else a[0] / st.bb
                 t["used"] = "pot"
@@ -858,7 +1156,7 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
             t["used"] = "hero_card_zone"
 
     # unit: are stacks shown in BB?
-    bb_texts = sum(1 for t in texts if (a := parse_amount(t["n"])) and a[1])
+    bb_texts = sum(1 for t in texts if (a := parse_amount(t["t"])) and a[1])
     st.unit = "BB" if bb_texts >= 2 else "chips"
 
     def to_bb(a):
@@ -866,12 +1164,25 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
         return v if is_bb or st.unit == "BB" else v / st.bb
 
     R = lay["seat_radius"]
-    # which seat layout this table uses: the one with more stack amounts next to its anchors
-    amounts = [(t["u"], t["v"]) for t in texts if parse_amount(t["n"]) and
-               (st.unit != "BB" or parse_amount(t["n"])[1])]
+    # which seat layout this table uses: most stacks within R of its anchors, breaking ties by
+    # total distance to those anchors (so cash 8-seat beats tournament 8-seat when both match 8).
+    amounts = [
+        (t["u"], t["v"]) for t in texts
+        if t["used"] is None and (
+            t["n"] in ("ALLIN", "ALL-IN")
+            or ((a := parse_amount(t["t"])) and (st.unit != "BB" or a[1]))
+        )
+    ]
 
     def fit(seats):
-        return sum(1 for s in seats if any(dist(a, tuple(s["stack"])) < R for a in amounts))
+        dists = []
+        for s in seats:
+            anc = tuple(s["stack"])
+            d = min((dist(a, anc) for a in amounts), default=None)
+            if d is not None and d < R:
+                dists.append(d)
+        return (len(dists), -sum(dists))
+
     best = max([lay["seats"]] + list(lay.get("seats_alt") or []), key=fit)   # max keeps the first on a tie
     if best is not lay["seats"] and fit(best) > fit(lay["seats"]):
         lay = dict(lay, seats=best)
@@ -880,14 +1191,26 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     seat_xy = [tuple(s["stack"]) for s in lay["seats"]]
     bet_xy = [tuple(s["bet"]) for s in lay["seats"]]
 
+    # Cash tables have a shorter felt (fh/fw ~ 0.419), so hero's cards and suit pips sit lower
+    # (down to v ~ 1.07, still above hero's name at v ~ 1.13). Keep v1=1.00 on tournament tables
+    # where hero's name sits at v ~ 1.03.
+    if seat_xy[0][1] > 1.15:
+        extra_v1 = min(1.08, seat_xy[0][1] - 0.10)
+        if extra_v1 > hv1:
+            lay = dict(lay, hero_cards=[hu0, hv0, hu1, extra_v1])
+            for t in texts:
+                if t["used"] is None and hu0 <= t["u"] <= hu1 and hv1 < t["v"] <= extra_v1:
+                    t["used"] = "hero_card_zone"
+
     # ---- stacks (amount nearest each stack anchor)
+    ref_xy = list(seat_xy)          # per-seat actual stack position when read, else layout anchor
     for i, anc in enumerate(seat_xy):
         best = None
         for t in texts:
             if t["used"] is not None:
                 continue
             n = t["n"]
-            a = parse_amount(n)
+            a = parse_amount(t["t"])
             is_allin = n in ("ALLIN", "ALL-IN")
             if not a and not is_allin:
                 continue
@@ -904,6 +1227,7 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
             if is_allin:
                 seat.labels.append("allin")
             t["used"] = f"stack{i}"
+            ref_xy[i] = (t["u"], t["v"])
 
     # ---- seats the capture region cuts off: a seat whose stack text lies outside the frame is never
     # read, so the table counts one player short and the seats acting before it are named a position
@@ -918,33 +1242,41 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
         if gaps[edge] < limit * fw:
             st.clipped_seats.append({"seat": i, "edge": edge})
 
-    # ---- labels, names, timers
+    # ---- labels, timers, and names (anchored to each seat's actual stack position when read)
+    name_cands: dict[int, list] = {}
     for t in texts:
         if t["used"] is not None:
             continue
-        d_all = [dist((t["u"], t["v"]), a) for a in seat_xy]
+        n = t["n"]
+        if n == "D":
+            continue  # handled by dealer button matching below
+        d_all = [dist((t["u"], t["v"]), a) for a in ref_xy]
         i = int(np.argmin(d_all))
         if d_all[i] > R * 1.25:
             continue
-        n = t["n"]
         if n in LABELS:
             st.seats[i].labels.append(LABELS[n])
             st.seats[i].present = True
             t["used"] = f"label{i}"
-        elif n.isdigit() and int(n) <= 99 and st.unit == "BB":
+        elif n.isdigit() and not n.startswith("0") and 1 <= int(n) <= 99 and st.unit == "BB":
             st.seats[i].acting = True
             t["used"] = f"timer{i}"
-        elif t["v"] < seat_xy[i][1] and not parse_amount(n):
-            if not st.seats[i].name:
-                st.seats[i].name = t["t"]
-                st.seats[i].present = True
-                t["used"] = f"name{i}"
+        elif t["v"] < ref_xy[i][1] and abs(t["u"] - ref_xy[i][0]) <= 0.085 and not parse_amount(t["t"]):
+            # score by closeness to the expected nameplate row (~0.075 felt heights above stack)
+            nd = dist((t["u"], t["v"]), (ref_xy[i][0], ref_xy[i][1] - 0.075))
+            name_cands.setdefault(i, []).append((nd, t))
+    for i, cands in name_cands.items():
+        if not st.seats[i].name:
+            _, t = min(cands, key=lambda c: c[0])
+            st.seats[i].name = t["t"]
+            st.seats[i].present = True
+            t["used"] = f"name{i}"
 
     # ---- bets: remaining amounts on/near the felt
     for t in texts:
         if t["used"] is not None:
             continue
-        a = parse_amount(t["n"])
+        a = parse_amount(t["t"])
         if not a or not (-0.1 < t["u"] < 1.1 and -0.15 < t["v"] < 1.05):
             continue
         if st.unit == "BB" and not a[1]:
@@ -955,9 +1287,9 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
             st.seats[i].bet += to_bb(a)
             t["used"] = f"bet{i}"
 
-    # ---- card backs
+    # ---- card backs (sampled above each seat's actual stack position when read)
     du0, dv0, du1, dv1 = lay["card_back_box"]
-    for i, (su, sv) in enumerate(seat_xy):
+    for i, (su, sv) in enumerate(ref_xy):
         if i == 0:
             continue
         box = (int(fx + (su + du0) * fw), int(fy + (sv + dv0) * fh),
@@ -977,36 +1309,104 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
         st.board = []
         print(f"board read failed: {type(e).__name__}: {e}", file=sys.stderr)
 
+    # ---- infer folded state when no "FOLD" badge is drawn (cash games and later streets)
+    # In cash games, folded players lose their cards and dim their avatar (and hero's cards dim)
+    # without keeping a "FOLD" text badge underneath their name. Requiring BOTH missing cards AND
+    # visual dimming (dimmed hero cards or dimmed avatar relative to active seats on the table)
+    # avoids false folds on 1-frame card-back flickers, between-hands frames, or un-dealt seats.
+    hand_active = bool(st.board) or any(s.has_cards for s in st.seats)
+    hero_dimmed = (st.seats[0].present and not st.seats[0].has_cards and not st.seats[0].folded
+                   and not st.seats[0].sitting_out and not st.seats[0].all_in
+                   and _hero_cards_dimmed(img, felt, lay))
+    if hero_dimmed:
+        st.seats[0].labels.append("fold")
+        hand_active = True
+    if hand_active:
+        hsv_full = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        av_p90 = {
+            s.idx: _avatar_p90_v(hsv_full, felt, ref_xy[s.idx][0], ref_xy[s.idx][1], s.idx)
+            for s in st.seats if s.present
+        }
+        table_bright = max((v for v in av_p90.values() if v is not None), default=0.0)
+        if table_bright >= 160.0:
+            for s in st.seats:
+                if (not s.present or (s.stack is None and len(s.name.strip()) < 5)
+                        or s.has_cards or s.folded or s.sitting_out or s.all_in or s.acting):
+                    continue
+                v90 = av_p90.get(s.idx)
+                if v90 is not None and 45.0 <= v90 < 150.0:
+                    s.labels.append("fold")
+
     # ---- blinds / button seats
     for s in st.seats:
         if "sb" in s.labels:
             st.sb_seat = s.idx
         if "bb" in s.labels:
             st.bb_seat = s.idx
+    d_texts = [t for t in texts if t["used"] is None and t["n"] == "D"
+               and -0.02 < t["u"] < 1.02 and -0.08 < t["v"] < 0.96]
     buttons = find_dealer_buttons(img, felt)
+    btn_pt = None
+    btn_src = ""
     if buttons:
-        cu, cv = 0.5, 0.5
-        bx, by, _ = max(buttons, key=lambda b: b[2])
+        def _btn_score(b):
+            bx, by, sc = b
+            bu, bv = uv(bx, by)
+            bonus = 0.5 if any(dist((bu, bv), (dt["u"], dt["v"])) < 0.04 for dt in d_texts) else 0.0
+            return sc + bonus
+        bx, by, _ = max(buttons, key=_btn_score)
+        btn_pt, btn_src = (bx, by), "button"
+    elif d_texts:
+        btn_pt, btn_src = (d_texts[0]["x"], d_texts[0]["y"]), "dealer_text"
+
+    if btn_pt is not None:
+        bx, by = btn_pt
+        st.button_xy = [round(float(bx), 1), round(float(by), 1)]
         bu, bv = uv(bx, by)
-        ang_b = math.atan2((bv - cv) * asp, bu - cu)
+        btn_xy = [tuple(s["btn"]) for s in lay["seats"]] if all("btn" in s for s in lay["seats"]) else None
         best = None
-        for s in st.seats:
-            if not s.present:
-                continue
-            su, sv = seat_xy[s.idx]
-            ang = math.atan2((sv - cv) * asp, su - cu)
-            dd = abs((ang - ang_b + math.pi) % (2 * math.pi) - math.pi)
-            if best is None or dd < best[0]:
-                best = (dd, s.idx)
-        if best:
+        if btn_xy is not None:
+            # Nearest seat's calibrated dealer-button spot: hero's "D" sits left of the hole cards
+            # while hero's stack sits right of the avatar, so angle-to-stack misassigned hero BTN to seat 1.
+            pres = [(dist((bu, bv), btn_xy[s.idx]), s.idx) for s in st.seats if s.present]
+            best_pres = min(pres, default=None)
+            best_any = min((dist((bu, bv), btn_xy[s.idx]), s.idx) for s in st.seats)
+            if best_pres is not None and (best_pres[0] < 0.14 or best_pres[0] <= best_any[0] + 0.04):
+                best = best_pres
+            elif best_any[0] < 0.10:
+                best = best_any  # dead button on an empty seat
+            else:
+                best = best_pres
+        else:
+            cu, cv = 0.5, 0.5
+            ang_b = math.atan2((bv - cv) * asp, bu - cu)
+            for s in st.seats:
+                if not s.present:
+                    continue
+                su, sv = seat_xy[s.idx]
+                ang = math.atan2((sv - cv) * asp, su - cu)
+                dd = abs((ang - ang_b + math.pi) % (2 * math.pi) - math.pi)
+                if best is None or dd < best[0]:
+                    best = (dd, s.idx)
+        if best is not None:
             st.button_seat = best[1]
-            st.button_source = "button"
+            st.button_source = btn_src
+            for dt in d_texts:
+                if dist((bu, bv), (dt["u"], dt["v"])) < 0.05:
+                    dt["used"] = f"dealer{st.button_seat}"
+    # ---- live blue hero action buttons + slider controls (None when pre-action / not hero's turn)
+    st.action_controls = find_action_controls(img, felt, texts, st.bb, st.unit)
+    if st.action_controls and st.to_call_hint is None:
+        call_btn = st.action_controls["buttons"].get("call")
+        if call_btn and call_btn.get("amount") is not None:
+            st.to_call_hint = call_btn["amount"]
+
     st.ok = True
     return st
 
 
 def annotate(img, st: TableState, layout=None):
-    """Debug overlay: felt, anchors and what each OCR box was used as."""
+    """Debug overlay: felt, anchors, dealer button and what each OCR box was used as."""
     lay = dict(DEFAULT_LAYOUT)
     if layout:
         lay.update(layout)
@@ -1020,6 +1420,33 @@ def annotate(img, st: TableState, layout=None):
                 p = (int(fx + u * fw), int(fy + v * fh))
                 cv2.circle(out, p, 6, col, -1)
                 cv2.putText(out, f"{i}", (p[0] + 7, p[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2)
+            if i < len(st.seats) and st.seats[i].folded:
+                if not any(t["used"] == f"label{i}" and t["n"] in ("FOLD", "FOLDED") for t in st.texts):
+                    stk_t = next((t for t in st.texts if t["used"] == f"stack{i}"), None)
+                    su, sv = (stk_t["u"], stk_t["v"]) if stk_t else s["stack"]
+                    p = (int(fx + su * fw) - 20, int(fy + (sv + 0.095) * fh))
+                    cv2.putText(out, "FOLD", p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 140, 255), 1)
+    if st.button_xy:
+        bx, by = int(st.button_xy[0]), int(st.button_xy[1])
+        cv2.circle(out, (bx, by), 18, (255, 0, 255), 2)
+        lbl = f"D->s{st.button_seat}" if st.button_seat is not None else "D"
+        cv2.putText(out, lbl, (bx + 20, by + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+    if st.action_controls:
+        for k, b in st.action_controls["buttons"].items():
+            x0, y0, x1, y1 = b["box"]
+            cv2.rectangle(out, (x0, y0), (x1, y1), (0, 255, 180), 2)
+            tag = f"ACT:{k}" + (f" {b['amount']:g}" if b.get("amount") is not None else "")
+            cv2.putText(out, tag, (x0 + 4, y0 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 180), 2)
+        sl = st.action_controls.get("slider")
+        if sl:
+            for nm, col in (("minus", (0, 220, 255)), ("plus", (0, 220, 255)), ("allin", (255, 120, 255))):
+                pt = sl.get(nm)
+                if pt:
+                    px, py = int(pt[0]), int(pt[1])
+                    cv2.drawMarker(out, (px, py), col, cv2.MARKER_CROSS, 12, 2)
+            bbx = sl.get("bet_box")
+            if bbx:
+                cv2.rectangle(out, (bbx[0], bbx[1]), (bbx[2], bbx[3]), (0, 220, 255), 1)
     for t in st.texts:
         x0, y0, x1, y1 = map(int, t["box"])
         col = (0, 200, 0) if t["used"] else (0, 0, 255)

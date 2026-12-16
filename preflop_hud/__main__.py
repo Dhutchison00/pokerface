@@ -10,6 +10,7 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--interval", type=float, help="seconds between captures (default 0.5)")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--data-dir", help="folder containing extracted solver_v2 data (overrides config.json)")
     ap.add_argument("--select-region", action="store_true", help="pick the capture region and exit")
     ap.add_argument("--check", metavar="FILE", help="parse one screenshot, print the result and exit")
     a = ap.parse_args()
@@ -24,6 +25,10 @@ def main():
         else:
             print("Cancelled")
         return
+
+    if a.data_dir:
+        from . import solver_v2 as v2
+        v2.set_data_dirs([a.data_dir, v2._REPO_DATA_DIR])
 
     if a.check:
         import cv2
@@ -46,7 +51,7 @@ def main():
         return
 
     from .server import serve
-    serve(port=a.port, image=a.image, open_browser=not a.no_browser, interval=a.interval)
+    serve(port=a.port, image=a.image, open_browser=not a.no_browser, interval=a.interval, data_dir=a.data_dir)
 
 
 if __name__ == "__main__":

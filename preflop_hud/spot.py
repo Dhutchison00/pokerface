@@ -41,7 +41,11 @@ def derive_spot(st) -> dict:
         return spot
 
     def dealt(s):
-        return s.present and (s.idx == 0 or s.has_cards or s.folded or s.bet > 0 or s.all_in)
+        # Folded players in cash games (and later streets) lose their FOLD badge while remaining
+        # seated with a stack: keep present non-sitting-out seats in the table ring so player count,
+        # button seat and positions don't shift as players fold. Tournament sitting-out seats still
+        # have cards and stay in the ring via s.has_cards.
+        return s.present and (not s.sitting_out or s.idx == 0 or s.has_cards or s.folded or s.bet > 0 or s.all_in)
 
     in_hand = [s for s in seats if dealt(s)]
     n = len(in_hand)
@@ -67,8 +71,13 @@ def derive_spot(st) -> dict:
     elif sb_seat is not None:
         bb_seat = next_in(sb_seat)
         source = "SB label"
-    elif st.button_seat in ring:
-        bb_seat = next_in(st.button_seat, 1 if n == 2 else 2)
+    elif st.button_seat is not None:
+        if st.button_seat in ring:
+            bb_seat = next_in(st.button_seat, 1 if n == 2 else 2)
+        else:
+            # dead button on an empty/sitting-out seat: SB is the first dealt seat clockwise after it
+            sb_after = min(ring, key=lambda idx: (idx - st.button_seat) % n_seats)
+            bb_seat = sb_after if n == 2 else next_in(sb_after)
         source = "dealer button"
     else:
         # last resort: posted blinds (bets of 0.5 / 1 BB before any action)
