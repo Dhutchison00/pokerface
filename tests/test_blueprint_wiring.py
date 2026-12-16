@@ -681,6 +681,56 @@ def test_prebuilt_windows_exe_fallback():
     print("prebuilt Windows solver_v2.exe fallback OK")
 
 
+def test_late_flop_join_and_aligned_search_actions():
+    pos6 = {"0": "BB", "1": "LJ", "2": "HJ", "3": "CO", "4": "BTN", "5": "SB"}
+    # 1. `build_search_request` aligns missing check before a later seat's bet on an unbet street
+    hand_skip = {
+        "id": 950, "hero": "AsKd", "street": "flop", "board": ["Ks", "7d", "2c"],
+        "in_hand": [0, 3, 4], "allin": [], "positions": pos6, "hero_turn": True, "notes": [],
+        "start": {"flop": {"pot": 7.5, "dead": None, "stacks": {0: 97.5, 3: 97.5, 4: 97.5}}},
+        "actions": [
+            {"street": "preflop", "seat": 3, "pos": "CO", "action": "raise", "to": 2.5},
+            {"street": "preflop", "seat": 4, "pos": "BTN", "action": "call", "to": 2.5},
+            {"street": "preflop", "seat": 0, "pos": "BB", "action": "call", "to": 2.5},
+            # BB (seat 0) checked, CO (seat 3) checked (omitted!), BTN (seat 4) bet 3.0
+            {"street": "flop", "seat": 0, "pos": "BB", "action": "check", "to": None},
+            {"street": "flop", "seat": 4, "pos": "BTN", "action": "bet", "to": 3.0},
+        ],
+    }
+    w_all = np.full(169, 0.5, dtype=float)
+    rng_stub = {"weights": {"BB": w_all, "CO": w_all, "BTN": w_all}, "line": "CO open, BTN call, BB call",
+                "source": "stub", "notes": []}
+    req, why = sv2.build_search_request(hand_skip, rng_stub, {"mode": "cash", "profile": "gto"})
+    assert why is None and req is not None, why
+    assert req["actions"] == [
+        {"kind": "check", "to_bb": 0.0},
+        {"kind": "check", "to_bb": 0.0},
+        {"kind": "bet", "to_bb": 3.0},
+    ], req["actions"]
+
+    # 2. Genuine postflop join ("joined on the flop") still solves with Caution-flagged estimated ranges
+    hand_late = {
+        "id": 951, "hero": "AsKd", "street": "flop", "board": ["Ks", "7d", "2c"],
+        "in_hand": [0, 4], "allin": [], "positions": pos6, "hero_turn": True,
+        "notes": ["joined on the flop: earlier streets weren't seen"],
+        "start": {"flop": {"pot": 5.5, "dead": None, "stacks": {0: 97.5, 4: 97.5}}},
+        "actions": [],
+    }
+    play_classes = ("AA", "KK", "QQ", "JJ", "TT", "AKs", "AQs", "AKo")
+
+    def stub_lookup(n, eff, dead, game, key):
+        acts = ["fold", "call", "raise", "check", "allin"]
+        strat = np.zeros((len(acts), 169), dtype=float)
+        for cls in play_classes:
+            strat[:, HAND_INDEX[cls]] = 1.0
+        return {"actions": acts, "strategy": strat, "reach": np.ones(169)}, "stub charts"
+
+    est = pf._estimate_late_flop_ranges(hand_late, stub_lookup, {"mode": "cash", "profile": "gto"})
+    assert est is not None and set(est["weights"]) == {"BTN", "BB"}, est
+    assert "single-raised pot" in est["line"] and any("joined after preflop" in n for n in est["notes"]), est
+    print("late-flop range estimation & search action alignment OK")
+
+
 if __name__ == "__main__":
     test_modes_profile_support()
     test_real_workspace_blueprints_wired()
@@ -690,6 +740,7 @@ if __name__ == "__main__":
     test_intermediate_tables_limp_fallback_and_5way_notes()
     test_hud_icm_5way_and_postflop_range_routing()
     test_prebuilt_windows_exe_fallback()
+    test_late_flop_join_and_aligned_search_actions()
     test_postflop_engine_routes_all_four_profiles()
     test_solved_charts_profile_routing()
     test_server_api_and_switches_html()

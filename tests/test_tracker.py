@@ -464,4 +464,154 @@ tr.update(tb.obs())
 pre_3b = [(p, a, to) for p, a, to, _ in line(tr, "preflop") if a != "fold"]
 assert pre_3b == [("HJ", "raise", 2.5), ("SB", "raise", 8.0), ("HJ", "call", 8.0)], pre_3b
 print("duplicate same-seat action coalescing OK")
+
+# ---------------------------------------------------------------- false hero fold guards & self-healing recovery
+# 1. Hero seat 0 missing stack/name (present=False) on deal frame still stays in hand
+tb, tr = Table(), Tracker()
+o0 = tb.obs()
+o0["seats"][0]["present"] = False
+tr.update(o0)
+assert 0 in tr.state()["in_hand"], tr.state()["in_hand"]
+
+# 2. Stray 1-frame "fold" label on seat 0 while hero_turn=True or bright has_cards=True must NOT fold hero
+tb, tr = flop_hand()
+o_turn = tb.obs()
+o_turn["hero_turn"] = True
+o_turn["seats"][0]["labels"] = ["fold"]
+o_turn["seats"][0]["has_cards"] = False
+tr.update(o_turn)
+assert 0 in tr.state()["in_hand"] and 0 not in tr.hand.folded, tr.state()
+o_stray = tb.obs()
+o_stray["seats"][0]["labels"] = ["fold"]     # lingering badge on 1 frame while bright cards still show
+tr.update(o_stray)
+assert 0 in tr.state()["in_hand"] and 0 not in tr.hand.folded, tr.state()
+
+# 3. False fold in a HU pot (even setting hand.over=True!) self-heals immediately when hero_turn=True returns
+tb, tr = flop_hand()
+o_glitch = tb.obs()
+o_glitch["seats"][0]["labels"] = ["fold"]
+o_glitch["seats"][0]["has_cards"] = False
+tr.update(o_glitch)
+assert 0 in tr.hand.folded and tr.hand.over, (tr.hand.folded, tr.hand.over)
+o_back = tb.obs()
+o_back["hero_turn"] = True
+tr.update(o_back)
+assert 0 in tr.state()["in_hand"] and 0 not in tr.hand.folded and not tr.hand.over, tr.state()
+assert not any(a["seat"] == 0 and a["action"] == "fold" for a in tr.state()["actions"]), tr.state()["actions"]
+
+# 4. False fold on street-close frame repairs earlier-street action cleanly (pop when already matched, call when facing bet)
+tb, tr = Table(), Tracker()
+tr.update(tb.obs())
+for i in (3, 4, 5, 6, 7):
+    tb.fold(i)
+    tr.update(tb.obs())
+tb.bet(0, 2.5)
+tr.update(tb.obs())
+tb.fold(1)
+tb.bet(2, 2.5)
+tr.update(tb.obs())
+tb.deal("Td", "7c", "2h")
+o_flop_glitch = tb.obs()
+o_flop_glitch["seats"][0]["labels"] = ["fold"]
+o_flop_glitch["seats"][0]["has_cards"] = False
+tr.update(o_flop_glitch)
+assert 0 in tr.hand.folded and tr.state()["street"] == "flop"
+o_flop_turn = tb.obs()
+o_flop_turn["hero_turn"] = True
+tr.update(o_flop_turn)
+assert 0 in tr.state()["in_hand"] and tr.state()["street"] == "flop"
+assert [(p, a, to) for p, a, to, _ in line(tr, "preflop") if a != "fold"] == [("BTN", "raise", 2.5), ("BB", "call", 2.5)], line(tr, "preflop")
+
+# Facing a villain bet on the flop, false fold on turn deal repairs flop fold* into inferred call*
+tb.bet(2, 3.0)
+tr.update(tb.obs())
+tb.deal("Kc")
+o_turn_glitch = tb.obs()
+o_turn_glitch["seats"][0]["labels"] = ["fold"]
+o_turn_glitch["seats"][0]["has_cards"] = False
+tr.update(o_turn_glitch)
+assert 0 in tr.hand.folded and tr.state()["street"] == "turn"
+# Even without hero_turn, 2 frames of live bright hero cards without fold label recover hero
+tr.update(tb.obs())
+tr.update(tb.obs())
+assert 0 in tr.state()["in_hand"] and 0 not in tr.hand.folded
+assert line(tr, "flop")[-1] == ("BTN", "call", 3.0, True), line(tr, "flop")
+print("false hero fold guards & self-healing recovery OK")
+
+# ---------------------------------------------------------------- fast auto-check/fold & single-open late preflop start
+# 1. Fast preflop start: UTG..LJ already auto-folded and HJ already opened 2.5bb on frame 1
+#    -> fully reconstructed WITHOUT poisoning the hand with a fatal "joined..." blocker!
+tb_late, tr_late = Table(), Tracker()
+for i in (3, 4, 5):
+    tb_late.fold(i)
+tb_late.bet(6, 2.5)
+tr_late.update(tb_late.obs())
+assert not any(n.startswith("joined") for n in tr_late.state()["notes"]), tr_late.state()["notes"]
+assert [a[:3] for a in line(tr_late, "preflop")] == [
+    ("UTG", "fold", None), ("UTG1", "fold", None), ("LJ", "fold", None), ("HJ", "raise", 2.5)
+], line(tr_late, "preflop")
+tb_late.fold(7)
+tb_late.bet(0, 2.5)
+tb_late.fold(1)
+tb_late.fold(2)
+tr_late.update(tb_late.obs())
+tb_late.deal("As", "7d", "2c")
+tr_late.update(tb_late.obs())
+assert not any(n.startswith("joined") for n in tr_late.state()["notes"]), tr_late.state()["notes"]
+
+# 2. Multiway flop where SB & HJ BOTH auto-check (OCR misses both CHECK badges) and hero BTN's turn starts
+tb_ac, tr_ac = Table(), Tracker()
+tr_ac.update(tb_ac.obs())
+for i in (3, 4, 5):
+    tb_ac.fold(i)
+tb_ac.bet(6, 2.5)
+tb_ac.fold(7)
+tb_ac.bet(0, 2.5)
+tb_ac.bet(1, 2.5)
+tb_ac.fold(2)
+tr_ac.update(tb_ac.obs())
+tb_ac.deal("Ks", "8d", "3c")
+o_fl = tb_ac.obs()
+o_fl["hero_turn"] = True
+tr_ac.update(o_fl)                                   # 1st frame of hero_turn (waits 1 frame against bet animation lag)
+tr_ac.update(dict(tb_ac.obs(), hero_turn=True))      # 2nd confirming frame -> backfills SB check*, HJ check*
+assert line(tr_ac, "flop") == [("SB", "check", None, True), ("HJ", "check", None, True)], line(tr_ac, "flop")
+
+# 3. 3-way flop where SB auto-checks (missed badge) and HJ bets 3.0 in the same frame -> SB check* inserted BEFORE HJ bet
+tb_ab, tr_ab = Table(), Tracker()
+tr_ab.update(tb_ab.obs())
+for i in (3, 4, 5):
+    tb_ab.fold(i)
+tb_ab.bet(6, 2.5)
+tb_ab.fold(7)
+tb_ab.bet(0, 2.5)
+tb_ab.bet(1, 2.5)
+tb_ab.fold(2)
+tr_ab.update(tb_ab.obs())
+tb_ab.deal("Ks", "8d", "3c")
+tr_ab.update(tb_ab.obs())
+tb_ab.bet(6, 3.0)                                    # HJ bets 3.0 without SB's CHECK badge ever seen
+tr_ab.update(tb_ab.obs())
+assert line(tr_ab, "flop") == [("SB", "check", None, True), ("HJ", "bet", 3.0, False)], line(tr_ab, "flop")
+
+# 4. 3-way flop where SB bets 3.0 and HJ auto-folds (cards vanish without FOLD badge) on frame 1 when hero's turn starts
+tb_af, tr_af = Table(), Tracker()
+tr_af.update(tb_af.obs())
+for i in (3, 4, 5):
+    tb_af.fold(i)
+tb_af.bet(6, 2.5)
+tb_af.fold(7)
+tb_af.bet(0, 2.5)
+tb_af.bet(1, 2.5)
+tb_af.fold(2)
+tr_af.update(tb_af.obs())
+tb_af.deal("Ks", "8d", "3c")
+tr_af.update(tb_af.obs())
+tb_af.bet(1, 3.0)
+tb_af.seats[6]["has_cards"] = False                  # cards vanished, no FOLD badge read yet
+o_af = tb_af.obs()
+o_af["hero_turn"] = True
+tr_af.update(o_af)
+assert line(tr_af, "flop") == [("SB", "bet", 3.0, False), ("HJ", "fold", None, True)], line(tr_af, "flop")
+print("fast auto-check/fold & late preflop recovery OK")
 print("all tests passed")

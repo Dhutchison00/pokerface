@@ -1611,10 +1611,39 @@ def build_search_request(
     preflop_key = "F:" + "/".join(pf_steps) if pf_steps else None
 
     obs = []
+    cur_active = list(seats)
+    cur_allin = {s for s, st_v in zip(seats, stacks) if float(st_v) <= 0.05}
+    cur_acted: set[int] = set()
+    cur_high = 0.0
+    cur_last: int | None = None
     for a in hand.get("actions") or []:
         if a.get("street") != street:
             continue
-        obs.append({"kind": a["action"], "to_bb": float(a.get("to") or 0.0)})
+        seat = a.get("seat")
+        act = a.get("action")
+        to_bb = float(a.get("to") or 0.0)
+        # Belt-and-suspenders alignment: if an earlier player's check on an unbet street wasn't
+        # recorded in `actions`, insert it so `solver_v2` never attributes a later bet to them.
+        if seat in cur_active and cur_high <= 0.05 and seat not in cur_acted:
+            start = (seats.index(cur_last) + 1) % len(seats) if cur_last in seats else 0
+            rot = seats[start:] + seats[:start]
+            for p in rot[:rot.index(seat)]:
+                if p in cur_active and p not in cur_allin and p not in cur_acted:
+                    obs.append({"kind": "check", "to_bb": 0.0})
+                    cur_acted.add(p)
+                    cur_last = p
+        obs.append({"kind": act, "to_bb": to_bb})
+        if seat in cur_active:
+            if act == "fold":
+                cur_active.remove(seat)
+            else:
+                cur_acted.add(seat)
+                if act in ("bet", "raise", "call", "allin"):
+                    if to_bb > cur_high + 0.05:
+                        cur_high = to_bb
+                    if act == "allin":
+                        cur_allin.add(seat)
+            cur_last = seat
 
     g = modes.normalize(game)
     is_cash = g["mode"] == "cash"

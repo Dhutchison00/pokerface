@@ -495,6 +495,90 @@ def build_ranges(hand, lookup, game, multiway=False):
             "notes": plan_notes}, None
 
 
+def _estimate_late_flop_ranges(hand, lookup, game):
+    """Fallback approximate flop starting ranges when tracking joined after preflop was swept.
+
+    Infers limped / single-raised / 3-bet structure from the flop starting pot and active seats'
+    preflop order, attaching a clear caution note so the HUD keeps playing instead of stalling.
+    """
+    positions = hand.get("positions") or {}
+    n = len(positions)
+    if not n:
+        return None
+    flop_seats = players_at(hand, "flop")
+    if not (2 <= len(flop_seats) <= 8):
+        return None
+    from .spot import POSITION_NAMES
+    preflop_order = POSITION_NAMES.get(n) or []
+    flop_pos = [positions.get(str(s)) for s in flop_seats]
+    if any(not p for p in flop_pos):
+        return None
+    ordered_pos = sorted(flop_pos, key=lambda p: preflop_order.index(p) if p in preflop_order else 99)
+
+    fl_st = (hand.get("start") or {}).get("flop") or {}
+    pot = fl_st.get("pot")
+    fl_stacks = fl_st.get("stacks") or {}
+    stk_vals = [float(fl_stacks.get(s, fl_stacks.get(str(s)))) for s in flop_seats
+                if fl_stacks.get(s, fl_stacks.get(str(s))) is not None]
+    if not pot or len(stk_vals) < 2:
+        return None
+    pot = float(pot)
+    eff = round(min(stk_vals) + pot / max(len(flop_seats), 2), 2)
+    g = modes.normalize(game)
+    dead = 0.0 if g["mode"] == "cash" else (1.0 if n >= 7 else (0.75 if n == 6 else 0.5))
+    sb = _sb_name(n)
+
+    opener = ordered_pos[0]
+    plan = {}
+    if pot <= 3.8 + 0.8 * max(0, len(ordered_pos) - 2):
+        kind_lbl = "limped pot"
+        for p in ordered_pos:
+            if p == "BB":
+                plan[p] = ("BB_VS_LIMP", "check")
+            elif p == sb:
+                plan[p] = (f"RFI:{sb}", "call")
+            else:
+                plan[p] = (f"RFI:{p}", "raise")
+    elif len(ordered_pos) == 2 and pot >= 13.0:
+        kind_lbl = "3-bet pot"
+        plan[opener] = (f"VS_3BET:{opener}:{ordered_pos[1]}", "call")
+        plan[ordered_pos[1]] = (f"VS_OPEN:{ordered_pos[1]}:{opener}", "raise")
+    else:
+        kind_lbl = "single-raised pot"
+        plan[opener] = (f"RFI:{opener}", "raise")
+        for p in ordered_pos[1:]:
+            plan[p] = (f"VS_OPEN:{p}:{opener}", "call")
+
+    weights, sources = {}, set()
+    for pos, (key, action) in plan.items():
+        node, src = lookup(n, eff, dead, game, key)
+        if node is None or action not in node["actions"]:
+            node2, src2 = (lookup(n, eff, dead, game, f"RFI:{pos}") if pos != "BB" else (None, None))
+            if node2 is not None and "raise" in node2["actions"]:
+                strat = np.asarray(node2["strategy"], float)[node2["actions"].index("raise")]
+                w = np.clip(np.asarray(node2["reach"], float) * strat, 0.0, 1.0)
+                weights[pos] = w if float(w.sum()) > 1e-4 else np.full(169, 0.5, dtype=float)
+                sources.add(src2)
+            else:
+                weights[pos] = np.full(169, 0.5, dtype=float)
+                sources.add("estimated wide range")
+            continue
+        strat = np.asarray(node["strategy"], float)[node["actions"].index(action)]
+        w = np.clip(np.asarray(node["reach"], float) * strat, 0.0, 1.0)
+        weights[pos] = w if float(w.sum()) > 1e-4 else np.full(169, 0.5, dtype=float)
+        sources.add(src)
+
+    note = (f"Tracking joined after preflop: assumed {kind_lbl} ({' vs '.join(ordered_pos)}) "
+            f"from the {pot:g}bb flop pot")
+    return {
+        "weights": weights,
+        "line": f"{kind_lbl} (estimated from {pot:g}bb pot)",
+        "source": " + ".join(sorted(sources)),
+        "eff_preflop": eff,
+        "notes": [note],
+    }
+
+
 def range_string(w, eps=0.0005):
     out = []
     for name, f in zip(HAND_NAMES, w):
@@ -972,6 +1056,8 @@ class PostflopEngine:
         if len(players_at(hand, "flop")) > 2:
             return self._advise_multiway(hand, game)
         ranges, why = build_ranges(hand, self.lookup, game)
+        if ranges is None and self._use_v2 and why and "tracking started late" in why:
+            ranges = _estimate_late_flop_ranges(hand, self.lookup, game)
         if ranges is None:
             return self._no_ranges(hand, why)
         if self._use_v2 and self._hu_engine == "solver_v2":
@@ -1066,6 +1152,8 @@ class PostflopEngine:
         """3-8 players saw the flop: solve live via `solver_v2` with exact street-to-street combo
         range carry-over (showing showdown equity only if `solver_v2` is unavailable or >8 players)."""
         ranges, why = build_ranges(hand, self.lookup, game, multiway=True)
+        if ranges is None and self._use_v2 and why and "tracking started late" in why:
+            ranges = _estimate_late_flop_ranges(hand, self.lookup, game)
         if ranges is None:
             return self._no_ranges(hand, why)
         n_flop = len(players_at(hand, "flop"))
