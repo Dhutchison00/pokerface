@@ -79,6 +79,10 @@ because they are too large for git.
      list (`["D:/PokerMTT", "D:/PokerCash"]`), pass `--data-dir PATH` on the command line, or set the
      `SOLVER_V2_DATA_DIR` environment variable. Leave `"solver_v2_data_dir": ""` to use repo-local
      `data/solver_v2/`.
+3. **Postflop engine binary:** Windows includes a prebuilt portable binary at
+   `solver_v2/bin/win64/solver_v2.exe` (used automatically with no Rust install needed). On macOS or
+   Linux — or after editing Rust source — compile once with Rust installed:
+   `python -m preflop_hud.solver_v2 build`.
 
 ## What it reads
 

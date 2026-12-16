@@ -525,9 +525,23 @@ def _cargo_env() -> dict[str, str]:
     return env
 
 
+def prebuilt_exe_path() -> str | None:
+    """Path to the checked-in portable prebuilt `solver_v2` binary, if available for this OS."""
+    if os.name == "nt":
+        return os.path.join(CRATE_DIR, "bin", "win64", "solver_v2.exe")
+    return None
+
+
 def exe_path() -> str:
+    """Return the locally compiled release binary if present, else the prebuilt Windows binary."""
     name = "solver_v2.exe" if os.name == "nt" else "solver_v2"
-    return os.path.join(CRATE_DIR, "target", "release", name)
+    built = os.path.join(CRATE_DIR, "target", "release", name)
+    if os.path.isfile(built):
+        return built
+    pre = prebuilt_exe_path()
+    if pre and os.path.isfile(pre):
+        return pre
+    return built
 
 
 def build_exe() -> str:
@@ -538,7 +552,8 @@ def build_exe() -> str:
         env=_cargo_env(),
         check=True,
     )
-    path = exe_path()
+    name = "solver_v2.exe" if os.name == "nt" else "solver_v2"
+    path = os.path.join(CRATE_DIR, "target", "release", name)
     if not os.path.isfile(path):
         raise RuntimeError(f"build succeeded but binary not found at {path}")
     return path

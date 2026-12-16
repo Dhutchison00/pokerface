@@ -662,6 +662,25 @@ def test_hud_icm_5way_and_postflop_range_routing():
     print("HUD ICM priority, 4/5-way ranges & postflop range routing OK")
 
 
+def test_prebuilt_windows_exe_fallback():
+    if os.name != "nt":
+        return
+    pre = sv2.prebuilt_exe_path()
+    assert pre is not None and os.path.isfile(pre), pre
+    orig_isfile = os.path.isfile
+    built = os.path.join(sv2.CRATE_DIR, "target", "release", "solver_v2.exe")
+
+    def fake_isfile(p):
+        if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(built)):
+            return False
+        return orig_isfile(p)
+
+    with mock.patch("os.path.isfile", side_effect=fake_isfile):
+        resolved = sv2.exe_path()
+        assert os.path.normcase(os.path.abspath(resolved)) == os.path.normcase(os.path.abspath(pre)), resolved
+    print("prebuilt Windows solver_v2.exe fallback OK")
+
+
 if __name__ == "__main__":
     test_modes_profile_support()
     test_real_workspace_blueprints_wired()
@@ -670,6 +689,7 @@ if __name__ == "__main__":
     test_configured_server_dir_live()
     test_intermediate_tables_limp_fallback_and_5way_notes()
     test_hud_icm_5way_and_postflop_range_routing()
+    test_prebuilt_windows_exe_fallback()
     test_postflop_engine_routes_all_four_profiles()
     test_solved_charts_profile_routing()
     test_server_api_and_switches_html()
