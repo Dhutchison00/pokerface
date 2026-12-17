@@ -244,6 +244,202 @@ def _flop_stack(hand, seat):
     return (fl.get("stacks") or {}).get(seat, (fl.get("stacks") or {}).get(str(seat)))
 
 
+def _find_limp_v2_chart(v2_charts, n, eff, dead, game):
+    """Find the best installed `solver_v2` `limp_5w` preflop chart for `(n, eff, dead, game)`.
+    Tries the active profile first (e.g. Cash GTO `cash_limp_5w`), then falls back to `exploit`
+    limp blueprints (e.g. `mtt_limp_5w_exploit`) when clean GTO/ICM charts have no early limps.
+    Returns `(chart, chart_n, is_fallback_exploit)` or `(None, 0, False)`."""
+    if v2_charts is None:
+        return None, 0, False
+    g = modes.normalize(game)
+    tag = modes.gtopen_tag(g)
+    prof = g.get("profile", "gto")
+    chip_tag = "" if g["mode"] == "tournament" else tag
+
+    def pick(t_use, p_use):
+        cands = v2_charts._candidates(n, eff, dead, t_use, profile=p_use, prefer_limp=True)
+        for fn, path in cands:
+            if "_limp" not in os.path.basename(path).lower():
+                continue
+            ch = v2_charts._load(path)
+            if ch.has_lines:
+                return ch, fn
+        return None, 0
+
+    if not g["icm_stage"]:
+        ch, fn = pick(tag, prof)
+        if ch is not None:
+            return ch, fn, False
+    ch, fn = pick(chip_tag, "exploit")
+    if ch is not None:
+        return ch, fn, (prof != "exploit" or bool(g["icm_stage"]))
+    return None, 0, False
+
+
+def _try_limped_v2_ranges(hand, lookup, game):
+    """Build 2-8 way limped / multi-limped pot ranges from an installed `solver_v2` `limp_5w`
+    blueprint without failing all-or-nothing when Hero never over-limps a 3rd/4th limp (e.g.
+    `L:LJ.c/HJ.c>CO` has Hero `call=0%` because Hero iso-raises, even though villains over-limp
+    into `L:LJ.c/HJ.c/CO.c>BB`). Each player uses its exact solved node when available, falling
+    back cleanly to the nearest over-limp / multi-limp BB node in the SAME limp blueprint."""
+    solved_obj = getattr(lookup, "__self__", None)
+    v2_charts = getattr(solved_obj, "v2_charts", None)
+    if v2_charts is None:
+        return None
+    steps, lline = line_plan(hand)
+    if steps is None or not (2 <= len(steps) <= 8):
+        return None
+    positions = hand.get("positions") or {}
+    n = len(positions)
+    if not n:
+        return None
+    sb = _sb_name(n)
+
+    # Identify preflop limpers (calls before the first raise/allin) and any iso-raiser
+    limpers = []
+    iso_raiser = None
+    for a in hand.get("actions") or []:
+        if a.get("street") != "preflop":
+            continue
+        act, p = a.get("action"), a.get("pos")
+        if act in ("raise", "allin"):
+            if iso_raiser is None:
+                iso_raiser = p
+        elif act == "call" and iso_raiser is None:
+            if p not in limpers:
+                limpers.append(p)
+    # Only engage on early-position limps or 2+ limper pots (SB-only complete is already exact).
+    if not limpers or (len(limpers) == 1 and limpers[0] == sb):
+        return None
+
+    seat_of = {v: int(k) for k, v in positions.items()}
+    stacks = []
+    for pos in steps:
+        s = _start_stack(hand, seat_of[pos])
+        if s is None:
+            to = max((a["to"] or 0.0 for a in hand["actions"] if a["street"] == "preflop" and a["pos"] == pos),
+                     default=0.0)
+            fs = _flop_stack(hand, seat_of[pos])
+            s = None if fs is None else fs + to
+        if s is not None:
+            stacks.append(s)
+    if len(stacks) < 2:
+        return None
+    eff = min(stacks)
+    dead = ((hand.get("start") or {}).get("preflop") or {}).get("dead") or 0.0
+
+    ch, fn, used_fallback = _find_limp_v2_chart(v2_charts, n, eff, dead, game)
+    if ch is None:
+        return None
+    from .solver_v2 import remap_chart_key
+
+    def query_node(raw_key, action, min_step=LINE_MIN_STEP):
+        d = ch.line(remap_chart_key(raw_key, n, fn))
+        if d is None or action not in d["actions"]:
+            return None
+        reach = np.asarray(d["reach"], float)
+        strat = np.asarray(d["strategy"], float)[d["actions"].index(action)]
+        here = COMBO_WEIGHTS * reach
+        freq = float((here * strat).sum() / max(here.sum(), 1e-9))
+        if freq < min_step or float(d.get("prob", 1.0)) * freq < LINE_MIN_PROB:
+            return None
+        return np.clip(reach * strat, 0.0, 1.0)
+
+    weights = {}
+    approximated = []
+    for pos, step in steps.items():
+        raw_key, act = step["key"], step["action"]
+        w = query_node(raw_key, act)
+        if w is not None:
+            weights[pos] = w
+            continue
+
+        # Parse prefix tokens from `L:LJ.c/HJ.c>CO`
+        body = raw_key[2:].split(">")[0] if raw_key.startswith("L:") else ""
+        toks = [t for t in body.split("/") if t]
+        prev_limps = [t[:-2] for t in toks if t.endswith(".c")]
+
+        if act == "call" and pos in limpers and iso_raiser is None:
+            # 3rd/4th over-limper where Hero iso-raises instead of over-limping: use this seat's
+            # solved over-limp range facing a single limper (or open-limp) from the SAME blueprint.
+            for prev in reversed(prev_limps):
+                w = query_node(f"L:{prev}.c>{pos}", "call")
+                if w is not None:
+                    approximated.append(f"{pos} (from {pos} vs {prev} limp)")
+                    break
+            if w is None:
+                w = query_node(f"L:>{pos}", "call")
+                if w is not None:
+                    approximated.append(f"{pos} (from {pos} open-limp)")
+            if w is None and prev_limps:
+                # Even tighter GTO limp chart: check slightly looser 0.3% floor before giving up
+                for prev in reversed(prev_limps):
+                    w = query_node(f"L:{prev}.c>{pos}", "call", min_step=0.003)
+                    if w is not None:
+                        approximated.append(f"{pos} (from {pos} vs {prev} limp)")
+                        break
+        elif act == "check" and pos == "BB" and prev_limps:
+            # BB checking behind 3+ limpers when chart capped at 2 limpers: use longest multi-limp BB node!
+            for k_len in range(min(len(prev_limps) - 1, 2), 0, -1):
+                sub_key = "L:" + "/".join(f"{p}.c" for p in prev_limps[:k_len]) + ">BB"
+                w = query_node(sub_key, "check")
+                if w is not None:
+                    approximated.append(f"BB check (from {k_len}-limper BB node)")
+                    break
+        elif act == "raise" and prev_limps:
+            for k_len in range(min(len(prev_limps), 2), 0, -1):
+                sub_key = "L:" + "/".join(f"{p}.c" for p in prev_limps[:k_len]) + f">{pos}"
+                w = query_node(sub_key, "raise")
+                if w is not None:
+                    approximated.append(f"{pos} iso (from {k_len}-limper node)")
+                    break
+        elif act == "call" and iso_raiser is not None:
+            cand_keys = []
+            if pos in limpers:
+                cand_keys.append(f"L:{pos}.c/{iso_raiser}.r>{pos}")
+            for prev in reversed(prev_limps):
+                if prev != pos:
+                    cand_keys.append(f"L:{prev}.c/{iso_raiser}.r>{pos}")
+            cand_keys.append(f"L:{iso_raiser}.r>{pos}")
+            for ck in cand_keys:
+                w = query_node(ck, "call")
+                if w is not None:
+                    approximated.append(f"{pos} call vs {iso_raiser} iso")
+                    break
+
+        if w is None:
+            return None
+        weights[pos] = w
+
+    m = ch.meta
+    v2_stack = float(m["stack"])
+    iters = int(m.get("iterations") or 0)
+    it_tag = f"{iters / 1e9:g}B" if iters >= 1_000_000_000 else f"{iters // 1_000_000}M"
+    is_exp = "exploit" in os.path.basename(ch.path).lower() or str(m.get("profile") or "").lower() == "exploit"
+    prof_lbl = " Exploit" if is_exp else ""
+    notes = []
+    if used_fallback:
+        g = modes.normalize(game)
+        if g["icm_stage"]:
+            notes.append(f"Limped pot: preflop ranges from chip-EV solver_v2 {v2_stack:g}bb limp blueprint "
+                         "(equal-stack ICM charts don't include early limps)")
+        else:
+            notes.append(f"Limped pot: preflop ranges from solver_v2 {v2_stack:g}bb limp blueprint "
+                         "(clean GTO charts don't include early limps)")
+    if approximated:
+        notes.append(f"Multi-limp over-limp proxy in solver_v2 {v2_stack:g}bb limp blueprint: "
+                     + ", ".join(approximated))
+    if v2_stack and abs(eff - v2_stack) / v2_stack > 0.15:
+        notes.append(f"preflop ranges from solver_v2 {v2_stack:g}bb blueprint (this pot started at {eff:g}bb)")
+    return {
+        "weights": weights,
+        "line": lline,
+        "source": f"solver_v2 {it_tag}{prof_lbl} {v2_stack:g}bb limp preflop charts",
+        "eff_preflop": eff,
+        "notes": notes,
+    }
+
+
 def _try_v2_line_ranges(hand, lookup, game, min_players=3):
     """Build exact 2-5 way preflop ranges line-by-line from our `solver_v2` preflop blueprints
     (covering multiway SRPs, 3-bet pots, and limped pots without the HU overcall proxy).
@@ -583,6 +779,9 @@ def build_ranges(hand, lookup, game, multiway=False):
             v2_rng = _try_v2_line_ranges(hand, lookup, game)
             if v2_rng is not None:
                 return v2_rng, None
+        limp_rng = _try_limped_v2_ranges(hand, lookup, game)
+        if limp_rng is not None:
+            return limp_rng, None
         plan, line = mw.multiway_plan(hand)
         plan_notes = [] if plan is None else list(dict.fromkeys(v[2] for v in plan.values() if len(v) > 2))
         plan = None if plan is None else {p: v[:2] for p, v in plan.items()}
@@ -591,8 +790,8 @@ def build_ranges(hand, lookup, game, multiway=False):
         if lib_rng is not None:
             return lib_rng, None
         plan, line, plan_notes = preflop_plan(hand)
-        # If `_preflop_plan` only has an assumed early-limp proxy (or Exploit mode has a solved
-        # limp line in `solver_v2`), prefer exact `solver_v2` line-by-line ranges when available.
+        # If `preflop_plan` only has an assumed early-limp proxy (or Exploit mode has a solved
+        # limp line in `solver_v2`), prefer exact `solver_v2` limp blueprint ranges when available.
         if (
             plan is not None
             and any("limped" in n for n in plan_notes)
@@ -601,6 +800,9 @@ def build_ranges(hand, lookup, game, multiway=False):
             v2_limp = _try_v2_line_ranges(hand, lookup, game, min_players=2)
             if v2_limp is not None:
                 return v2_limp, None
+            limp_fb = _try_limped_v2_ranges(hand, lookup, game)
+            if limp_fb is not None:
+                return limp_fb, None
     steps = None
     if plan is None and not multiway:
         # not one of the lines above: follow the hand's own line through a chart export's lines

@@ -618,17 +618,41 @@ class SolvedCharts:
                         return lib_ch, None
                 gt_stack = eff if eff > 100.0 else SolverStore.grid_stack(eff)
                 gt = self.gtopen.get(n, gt_stack, spot.get("dead", 0.0), tag)
+                gt_err = None
                 if gt is None or not gt.has_lines:
-                    return None, f"{txt}: no GTOpen export with multiway lines for this table size and stack depth"
-                d = gt.line(lkey)
-                if d is None:
-                    return None, f"{txt}: the solver takes this line too rarely to have a chart for it"
-                if d["rare"] < LINE_MIN_STEP:
-                    return None, (f"{txt}: includes a play the solver makes {d['rare'] * 100:.1f}% of the time, "
+                    gt_err = f"{txt}: no GTOpen export with multiway lines for this table size and stack depth"
+                    d = None
+                else:
+                    d = gt.line(lkey)
+                    if d is None:
+                        gt_err = f"{txt}: the solver takes this line too rarely to have a chart for it"
+                    elif d["rare"] < LINE_MIN_STEP:
+                        gt_err = (f"{txt}: includes a play the solver makes {d['rare'] * 100:.1f}% of the time, "
                                   "too rare for the chart after it to be reliable")
-                if d["prob"] < LINE_MIN_PROB:
-                    return None, f"{txt}: the solver reaches this line too rarely for its chart to be reliable"
-                src_chart, source = gt, "gtopen"
+                        d = None
+                    elif d["prob"] < LINE_MIN_PROB:
+                        gt_err = f"{txt}: the solver reaches this line too rarely for its chart to be reliable"
+                        d = None
+                if d is not None:
+                    src_chart, source = gt, "gtopen"
+                else:
+                    # Early/multiway limps aren't in clean GTO or equal-stack ICM charts: fall back
+                    # to an installed `solver_v2` `limp_5w` blueprint (with a clear note) instead of
+                    # returning no chart on real multi-limp pots!
+                    has_early_limp = any(
+                        k == "c" and (p != ("BTN" if n == 2 else "SB") or sum(1 for _, kk in line if kk == "c") >= 2)
+                        for p, k in line
+                    ) and not any(k in ("r", "j") for _, k in line[:1])
+                    if has_early_limp:
+                        chip_tag = "" if game["mode"] == "tournament" else tag
+                        v2c_lf, v2d_lf = self.v2_charts.get_for_line(
+                            n, eff, spot.get("dead", 0.0), chip_tag, lkey,
+                            profile="exploit", min_step=LINE_MIN_STEP, min_prob=LINE_MIN_PROB,
+                        )
+                        if v2d_lf is not None:
+                            src_chart, d, source, use_v2 = v2c_lf, v2d_lf, "solver_v2", True
+                    if not use_v2:
+                        return None, gt_err
 
         top = max((p.get("bet") or 0.0 for p in spot.get("raises") or []), default=0.0)
         # an all-in in the charts is for the whole (equal) stack. A short stack's shove among bigger
@@ -659,6 +683,10 @@ class SolvedCharts:
         is_exp_chart = use_v2 and _is_exploit_v2(src_chart)
         if want_exploit and not is_exp_chart:
             notes.append(EXPLOIT_PREFLOP_NOTE)
+        elif is_exp_chart and game["icm_stage"]:
+            notes.append("ICM: early-limp line from chip-EV solver_v2 limp blueprint")
+        elif is_exp_chart and not want_exploit:
+            notes.append("Early-position limp isn't in clean GTO charts: showing solver_v2 limp blueprint")
         m = src_chart.meta
         antes = f", {m['dead']:g}bb antes" if m["dead"] else ""
         if use_v2:

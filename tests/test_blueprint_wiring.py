@@ -782,6 +782,78 @@ def test_auto_ram_budgeting_and_mmap_selection():
     print("auto-RAM budgeting & mmap selection OK")
 
 
+def test_multiway_4way_and_6way_limped_pots():
+    cfg = server.load_config()
+    srv_dir = cfg.get("solver_v2_data_dir")
+    if not srv_dir or not os.path.isdir(srv_dir):
+        print("skipping multiway limp test (dir not mounted)")
+        return
+    charts = SolvedCharts()
+    hand_4w = {
+        "id": 910, "hero": "AhKd", "street": "flop", "board": ["Ts", "7d", "2c"],
+        "in_hand": [0, 3, 4, 5], "allin": [], "hero_turn": True, "notes": [],
+        "positions": {"0": "BB", "1": "UTG", "2": "UTG1", "3": "LJ", "4": "HJ", "5": "CO", "6": "BTN", "7": "SB"},
+        "actions": [
+            {"street": "preflop", "seat": 1, "pos": "UTG", "action": "fold", "to": None},
+            {"street": "preflop", "seat": 2, "pos": "UTG1", "action": "fold", "to": None},
+            {"street": "preflop", "seat": 3, "pos": "LJ", "action": "call", "to": 1.0},
+            {"street": "preflop", "seat": 4, "pos": "HJ", "action": "call", "to": 1.0},
+            {"street": "preflop", "seat": 5, "pos": "CO", "action": "call", "to": 1.0},
+            {"street": "preflop", "seat": 6, "pos": "BTN", "action": "fold", "to": None},
+            {"street": "preflop", "seat": 7, "pos": "SB", "action": "fold", "to": None},
+            {"street": "preflop", "seat": 0, "pos": "BB", "action": "check", "to": None},
+        ],
+        "start": {
+            "preflop": {"pot": 2.5, "dead": 1.0, "stacks": {0: 50.0, 3: 50.0, 4: 50.0, 5: 50.0}},
+            "flop": {"pot": 5.5, "stacks": {0: 49.0, 3: 49.0, 4: 49.0, 5: 49.0}},
+        },
+    }
+    for game in (
+        {"mode": "tournament", "profile": "exploit"},
+        {"mode": "tournament", "profile": "gto"},
+        {"mode": "tournament", "profile": "exploit", "icm_stage": "ft"},
+    ):
+        rng, why = pf.build_ranges(hand_4w, charts.node, game, multiway=True)
+        assert why is None and rng is not None, (game, why)
+        assert "limp preflop charts" in rng["source"], (game, rng["source"])
+        assert not any("would open-raise" in n for n in rng["notes"]), (game, rng["notes"])
+        assert set(rng["weights"]) == {"LJ", "HJ", "CO", "BB"}
+
+    # Preflop BB vs 3 limpers must also serve the solver_v2 limp chart in GTO and ICM modes
+    spot_bb = {
+        "type": "LIMPED", "eff_bb": 50.0, "n_players": 8, "hero_pos": "BB",
+        "hero": {"seat": 0, "pos": "BB", "bet": 1.0, "total": 50.0},
+        "limpers": [{"pos": p, "bet": 1.0, "total": 50.0} for p in ("LJ", "HJ", "CO")],
+        "raises": [], "behind": [], "dead": 1.0,
+        "line": [("LJ", "c"), ("HJ", "c"), ("CO", "c")],
+    }
+    for game in (
+        {"mode": "tournament", "profile": "exploit"},
+        {"mode": "tournament", "profile": "gto"},
+        {"mode": "tournament", "profile": "exploit", "icm_stage": "ft"},
+    ):
+        ch, msg = charts.chart(spot_bb, game)
+        assert ch is not None and ch["source"] == "solver_v2", (game, msg)
+
+    # 6-way limped pot also succeeds from the limp blueprint
+    hand_6w = dict(hand_4w, in_hand=[0, 1, 2, 3, 4, 5], actions=[
+        {"street": "preflop", "seat": 1, "pos": "UTG", "action": "call", "to": 1.0},
+        {"street": "preflop", "seat": 2, "pos": "UTG1", "action": "call", "to": 1.0},
+        {"street": "preflop", "seat": 3, "pos": "LJ", "action": "call", "to": 1.0},
+        {"street": "preflop", "seat": 4, "pos": "HJ", "action": "call", "to": 1.0},
+        {"street": "preflop", "seat": 5, "pos": "CO", "action": "call", "to": 1.0},
+        {"street": "preflop", "seat": 6, "pos": "BTN", "action": "fold", "to": None},
+        {"street": "preflop", "seat": 7, "pos": "SB", "action": "fold", "to": None},
+        {"street": "preflop", "seat": 0, "pos": "BB", "action": "check", "to": None},
+    ], start={
+        "preflop": {"pot": 2.5, "dead": 1.0, "stacks": {i: 50.0 for i in (0, 1, 2, 3, 4, 5)}},
+        "flop": {"pot": 7.5, "stacks": {i: 49.0 for i in (0, 1, 2, 3, 4, 5)}},
+    })
+    rng6, why6 = pf.build_ranges(hand_6w, charts.node, {"mode": "tournament", "profile": "exploit"}, multiway=True)
+    assert why6 is None and rng6 is not None and len(rng6["weights"]) == 6
+    print("4-way & 6-way limped pot blueprint routing OK")
+
+
 if __name__ == "__main__":
     test_modes_profile_support()
     test_real_workspace_blueprints_wired()
@@ -793,6 +865,7 @@ if __name__ == "__main__":
     test_prebuilt_windows_exe_fallback()
     test_late_flop_join_and_aligned_search_actions()
     test_auto_ram_budgeting_and_mmap_selection()
+    test_multiway_4way_and_6way_limped_pots()
     test_postflop_engine_routes_all_four_profiles()
     test_solved_charts_profile_routing()
     test_server_api_and_switches_html()
