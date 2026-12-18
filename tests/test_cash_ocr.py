@@ -178,4 +178,68 @@ assert tr.in_hand
 tr.update(observe(st_f, derive_spot(st_f), t=2.0))
 assert 0 in tr.hand.folded and not tr.in_hand, (tr.hand.folded, tr.in_hand)
 print("visual fold detection (hero dimmed cards + dimmed avatars + bright-card guard + felt trim + tracker) OK")
+
+
+# ------------------------------------------------------------ 5. octagonal warm olive-green special-theme table
+# ClubWPT Gold treasure-hall theme: olive-green felt (H ~ 33..43, fh/fw ~ 0.497), wider side seats,
+# hero FOLD badge at v=1.27 (must not be misclassified as bottom action button), sunlit background window
+# behind right seat (warm cream R-B ~ +34 must not trigger card_back_fraction), and avatar timer at dx=0.117.
+Ho, Wo = 691, 1024
+ox, oy, ow, oh = 194, 153, 638, 317
+img_oct = np.full((Ho, Wo, 3), (38, 34, 46), np.uint8)
+# Olive-green felt with golden lighting gradient (H=42 top -> H=33 bottom, BGR ~(80, 156, 128) -> (81, 153, 141))
+for row in range(oh):
+    t = row / max(oh - 1, 1)
+    bgr = (int(78 + 10 * t), int(156 - 4 * t), int(124 + 22 * t))
+    img_oct[oy + row, ox:ox + ow] = bgr
+# White 'D' button at seat 5 (top right, u=0.819, v=0.049)
+dxo, dyo = int(ox + 0.819 * ow), int(oy + 0.049 * oh)
+cv2.circle(img_oct, (dxo, dyo), 11, (245, 245, 245), -1)
+cv2.putText(img_oct, "D", (dxo - 6, dyo + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (20, 20, 20), 2)
+# Cool slate-grey card backs above seat 2 (El Cindico) & seat 7 (Zwww)
+for (su, sv) in [(-0.164, 0.500), (0.991, 1.011)]:
+    du0, dv0, du1, dv1 = DEFAULT_LAYOUT["card_back_box"]
+    cv2.rectangle(img_oct, (int(ox + (su + du0) * ow), int(oy + (sv + dv0) * oh)),
+                  (int(ox + (su + du1) * ow), int(oy + (sv + dv1) * oh)), (98, 88, 80), -1)
+# Warm cream sunlit window behind folded seat 6 (Flushmaker1): must NOT trigger has_cards!
+du0, dv0, du1, dv1 = DEFAULT_LAYOUT["card_back_box"]
+cv2.rectangle(img_oct, (int(ox + (1.178 + du0) * ow), int(oy + (0.500 + dv0) * oh)),
+              (int(ox + (1.178 + du1) * ow), int(oy + (0.500 + dv1) * oh)), (141, 155, 179), -1)
+
+oct_seats = [
+    (0.556, 1.200, "DuperPoker", "38.1 BB"),
+    (0.023, 1.011, "DTown1971", "7.9 BB"),
+    (-0.164, 0.500, "El Cindico", "23.1 BB"),
+    (-0.018, 0.069, "YodaGma", "20.3 BB"),
+    (0.455, -0.081, "TexasMicro", "21.4 BB"),
+    (1.031, 0.065, "Subset", "42.3 BB"),
+    (1.178, 0.500, "Flushmaker1", "50.9 BB"),
+    (0.991, 1.011, "Zwww", "16.6 BB"),
+]
+ocr_oct = [
+    (_box(ox + 0.944 * ow, oy - 0.415 * oh), "BLINDS", 0.99),
+    (_box(ox + 0.944 * ow, oy - 0.366 * oh), "1,250/2,500(300)", 0.99),
+    (_box(ox + 0.499 * ow, oy + 0.287 * oh), "POT: 5.46 BB", 0.99),
+    (_box(ox + 0.111 * ow, oy + 0.457 * oh), "3 BB", 0.99),
+    (_box(ox + 0.947 * ow, oy + 0.457 * oh), "0.5 BB", 0.99),
+    (_box(ox + 0.794 * ow, oy + 0.752 * oh), "1 BB", 0.99),
+    (_box(ox + 0.549 * ow, oy + 1.271 * oh), "FOLD", 0.99),   # hero FOLD badge at v=1.271!
+    (_box(ox - 0.159 * ow, oy + 0.574 * oh), "RAISE", 0.99),
+    (_box(ox + 1.170 * ow, oy + 0.574 * oh), "FOLD", 0.99),
+    (_box(ox + 0.874 * ow, oy + 0.972 * oh, 20, 20), "14", 0.99),  # Zwww timer
+]
+for u, v, name, stk in oct_seats:
+    ocr_oct.append((_box(ox + u * ow, oy + (v - 0.075) * oh), name, 0.99))
+    ocr_oct.append((_box(ox + u * ow, oy + v * oh), stk, 0.99))
+
+st_oct = read_table(img_oct, ocr_result=ocr_oct)
+assert st_oct.ok and len(st_oct.seats) == 8, (st_oct.ok, st_oct.error, len(st_oct.seats))
+assert [s.stack for s in st_oct.seats] == [38.1, 7.9, 23.1, 20.3, 21.4, 42.3, 50.9, 16.6], [s.stack for s in st_oct.seats]
+assert [s.bet for s in st_oct.seats] == [0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.5, 1.0], [s.bet for s in st_oct.seats]
+assert st_oct.seats[0].folded and not st_oct.hero_buttons, (st_oct.seats[0].labels, st_oct.hero_buttons)
+assert st_oct.seats[2].has_cards and st_oct.seats[7].has_cards and not st_oct.seats[6].has_cards
+assert st_oct.seats[7].acting and st_oct.button_seat == 5
+sp_oct = derive_spot(st_oct)
+assert sp_oct["n_players"] == 8 and sp_oct["hero_pos"] == "UTG" and sp_oct["villain"]["pos"] == "LJ" and not sp_oct["warnings"]
+print("octagonal olive-green special-theme table (felt + 8 seats + hero badge + window filter + timer) OK")
 print("all tests passed")

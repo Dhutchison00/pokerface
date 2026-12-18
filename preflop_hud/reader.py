@@ -238,8 +238,12 @@ def card_back_fraction(img, box):
     y0, y1 = max(0, y0), min(H, y1)
     if x1 - x0 < 4 or y1 - y0 < 4:
         return 0.0
-    hsv = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-    m = (hsv[..., 1] < 60) & (hsv[..., 2] > 90)
+    crop = img[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # Exclude warm cream/gold room lighting (e.g. sunlit background windows behind side seats)
+    # while keeping cool slate-grey card backs (R - B ~ -17) and neutral white card faces (R - B ~ 0).
+    warm = (crop[..., 2].astype(np.int16) - crop[..., 0].astype(np.int16)) > 15
+    m = (hsv[..., 1] < 60) & (hsv[..., 2] > 90) & ~warm
     return float(m.mean())
 
 
@@ -1140,9 +1144,11 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     _, st.sb, st.bb, st.ante, bt = max(cands, key=lambda c: c[0])
     bt["used"] = "blinds"
 
-    # ---- hero action buttons (below the table)
+    # ---- hero action buttons (below the table; ignore hero's own status badge directly under seat 0)
     for t in texts:
         if t["v"] > 1.2 and t["used"] is None:
+            if t["v"] <= 1.31 and 0.44 <= t["u"] <= 0.66:
+                continue  # hero's FOLD/CHECK/CALL/RAISE badge on cash / octagonal layouts (seat 0 v ~ 1.20)
             n = t["n"]
             for kw in ("FOLD", "CALL", "CHECK", "RAISE", "BET", "ALLIN"):
                 if n.startswith(kw):
@@ -1218,7 +1224,7 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
     # (down to v ~ 1.07, still above hero's name at v ~ 1.13). Keep v1=1.00 on tournament tables
     # where hero's name sits at v ~ 1.03.
     if seat_xy[0][1] > 1.15:
-        extra_v1 = min(1.08, seat_xy[0][1] - 0.10)
+        extra_v1 = min(1.10, seat_xy[0][1] - 0.10)
         if extra_v1 > hv1:
             lay = dict(lay, hero_cards=[hu0, hv0, hu1, extra_v1])
             for t in texts:
@@ -1275,13 +1281,14 @@ def read_table(img, layout=None, ocr_result=None) -> TableState:
             continue  # handled by dealer button matching below
         d_all = [dist((t["u"], t["v"]), a) for a in ref_xy]
         i = int(np.argmin(d_all))
-        if d_all[i] > R * 1.25:
+        is_timer = n.isdigit() and not n.startswith("0") and 1 <= int(n) <= 99 and st.unit == "BB"
+        if d_all[i] > R * (1.65 if is_timer else 1.25):
             continue
         if n in LABELS:
             st.seats[i].labels.append(LABELS[n])
             st.seats[i].present = True
             t["used"] = f"label{i}"
-        elif n.isdigit() and not n.startswith("0") and 1 <= int(n) <= 99 and st.unit == "BB":
+        elif is_timer:
             st.seats[i].acting = True
             t["used"] = f"timer{i}"
         elif t["v"] < ref_xy[i][1] and abs(t["u"] - ref_xy[i][0]) <= 0.085 and not parse_amount(t["t"]):

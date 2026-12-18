@@ -14,8 +14,13 @@ DEFAULT_LAYOUT = {
     # HSV range of the felt (OpenCV H is 0..180)
     "felt_hsv_lo": [40, 60, 40],
     "felt_hsv_hi": [90, 255, 255],
-    # other table themes, tried as well (the largest blob wins): red, which wraps around hue 0
-    "felt_hsv_extra": [[[[0, 120, 50], [8, 255, 255]], [[172, 120, 50], [180, 255, 255]]]],
+    # other table themes, tried as well (the largest blob wins):
+    # 1) red table (wraps around hue 0)
+    # 2) warm-lit olive-green octagonal table (ClubWPT Gold special event / treasure hall theme)
+    "felt_hsv_extra": [
+        [[[0, 120, 50], [8, 255, 255]], [[172, 120, 50], [180, 255, 255]]],
+        [[[28, 45, 40], [52, 255, 255]]],
+    ],
     "seats": [
         # stack: where the "19.7 BB" text sits.   bet: where that seat's bet chips land.
         # btn: where the white "D" dealer button sits when that seat is on the button.
@@ -49,6 +54,17 @@ DEFAULT_LAYOUT = {
         {"stack": [0.947, 0.059], "bet": [0.734, 0.171], "btn": [0.760, 0.035]},   # 5 top right
         {"stack": [1.020, 0.481], "bet": [0.830, 0.423], "btn": [0.879, 0.617]},   # 6 right
         {"stack": [0.920, 1.013], "bet": [0.739, 0.745], "btn": [0.740, 0.850]},   # 7 bottom right
+    ], [
+        # 3) 8-seat octagonal special-theme table (narrower felt, fh/fw ~ 0.497):
+        #    side seats sit wider outside the felt and bottom seats sit lower.
+        {"stack": [0.556, 1.200], "bet": [0.420, 0.720], "btn": [0.415, 0.850]},   # 0 hero, bottom centre
+        {"stack": [0.023, 1.011], "bet": [0.210, 0.752], "btn": [0.230, 0.850]},   # 1 bottom left
+        {"stack": [-0.164, 0.500], "bet": [0.111, 0.457], "btn": [0.045, 0.580]},  # 2 left
+        {"stack": [-0.018, 0.069], "bet": [0.260, 0.160], "btn": [0.181, 0.049]},  # 3 top left
+        {"stack": [0.455, -0.081], "bet": [0.455, 0.130], "btn": [0.560, 0.030]},  # 4 top centre
+        {"stack": [1.031, 0.065], "bet": [0.740, 0.160], "btn": [0.819, 0.049]},   # 5 top right
+        {"stack": [1.178, 0.500], "bet": [0.920, 0.457], "btn": [0.955, 0.580]},   # 6 right
+        {"stack": [0.991, 1.011], "bet": [0.794, 0.752], "btn": [0.770, 0.850]},   # 7 bottom right
     ]],
     # hero hole-card area
     "hero_cards": [0.44, 0.76, 0.61, 1.00],          # u0, v0, u1, v1
